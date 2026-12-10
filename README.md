@@ -36,7 +36,8 @@ dnf install pgvector_pgvector16 postgresql-server     # RHEL-семейство
 
 Миграции при старте сами выполняют `create extension if not exists vector`,
 поэтому роли подключения нужны права на создание расширения (superuser либо
-заранее созданный extension в базе).
+заранее созданный extension в базе). Как поднять сам кластер — за рамками
+этого README: сервису нужен только доступный `database_url`.
 
 ### Модель
 
@@ -58,43 +59,8 @@ sha256sum model.safetensors tokenizer.json
 
 ## Установка
 
-Всё живёт на отдельном LVM-разделе: 10 GB хватает на веса (2.2 GB), WAL и
-корпус. Имена юнитов, пользователя и каталогов — с одним префиксом
-`ya-mnemo`, чтобы на хосте было видно, чьё это.
-
-### Раздел и кластер PostgreSQL
-
-```sh
-sudo lvcreate -n ya-mnemo -L 10G ubuntu-vg        # VG — из `sudo vgs`
-sudo mkfs.ext4 -L ya-mnemo /dev/ubuntu-vg/ya-mnemo
-sudo mkdir -p /ya-mnemo && sudo mount /dev/ubuntu-vg/ya-mnemo /ya-mnemo
-UUID=$(sudo blkid -s UUID -o value /dev/ubuntu-vg/ya-mnemo)
-echo "UUID=$UUID /ya-mnemo ext4 defaults,noatime 0 2" | sudo tee -a /etc/fstab
-
-sudo apt install postgresql-18 postgresql-18-pgvector
-sudo pg_ctlcluster 18 main stop && sudo systemctl disable --now postgresql
-
-sudo install -d -o postgres -g postgres -m 0700 /ya-mnemo/data
-sudo -u postgres /usr/lib/postgresql/18/bin/initdb -D /ya-mnemo/data/postgresql \
-  --encoding=UTF8 --locale=C.UTF-8 --auth-local=trust --auth-host=scram-sha-256
-```
-
-Кластер слушает только loopback. Порт свободный: в `postgresql.conf` задайте
-`listen_addresses = '127.0.0.1'` и `port` (проверьте `ss -ltn` — 5432 держит
-системный кластер, 5433 часто занимает чужой процесс). В `pg_hba.conf` для
-`host` оставьте `scram-sha-256`.
-
-Кластер поднимает `ya-mnemo-db.service`. Роль и база создаются суперюзера:
-`create extension` обычному пользователю не даёт, а миграции при старте
-выполняют `create extension if not exists vector`.
-
-```sh
-sudo -u postgres psql -p PORT -d postgres -c "create role mnemo login password '…'"
-sudo -u postgres psql -p PORT -d postgres -c "create database mnemo owner mnemo"
-sudo -u postgres psql -p PORT -d mnemo    -c "create extension vector"
-```
-
-### Бинарь, конфиг, веса
+Имена юнитов, пользователя и каталогов — с одним префиксом `ya-mnemo`, чтобы
+на хосте было видно, чьё это. Раскладку выбираете свою; ниже — рабочая.
 
 ```sh
 curl -LO https://github.com/vadv/ya-mnemo/releases/latest/download/mnemo-0.1.0-x86_64-unknown-linux-gnu.tar.gz
@@ -106,17 +72,17 @@ sudo useradd --system --no-create-home --shell /usr/sbin/nologin ya-mnemo
 sudo install -d -o ya-mnemo -g ya-mnemo /ya-mnemo/bin /ya-mnemo/etc
 sudo install -m 0755 mnemo /ya-mnemo/bin/mnemo
 sudo install -m 0600 mnemo.toml.example /ya-mnemo/etc/mnemo.toml
-sudo install -m 0644 ya-mnemo.service ya-mnemo-db.service /etc/systemd/system/
+sudo install -m 0644 ya-mnemo.service /etc/systemd/system/
 sudo install -d -o ya-mnemo -g ya-mnemo /ya-mnemo/models/bge-m3/1_Pooling
 ```
 
-Своя сборка — `cargo build --release`, Rust нужен только на этом шаге.
-Веса — в `/ya-mnemo/models/bge-m3` (см. «Модель»).
+Своя сборка — `cargo build --release`, Rust нужен только на этом шаге. Веса —
+в `/ya-mnemo/models/bge-m3` (см. «Модель»).
 
 Конфиг `/ya-mnemo/etc/mnemo.toml` — только пути и лимиты:
 
 ```toml
-database_url = "postgres://mnemo:PASSWORD@127.0.0.1:PORT/mnemo"
+database_url = "postgres://mnemo:PASSWORD@127.0.0.1:5432/mnemo"
 model_dir    = "/ya-mnemo/models/bge-m3"
 cpu_threads  = 8            # по CPU quota процесса, а не по числу logical CPUs
 ```
@@ -127,12 +93,11 @@ cpu_threads  = 8            # по CPU quota процесса, а не по чи
 
 ### systemd
 
-Юниты лежат в архиве релиза и в `packaging/` репозитория:
-`ya-mnemo.service` (приложение) и `ya-mnemo-db.service` (кластер на
-`/ya-mnemo/data/postgresql`). Оба `enable`, порядок задаёт `Requires`.
+Юнит `ya-mnemo.service` лежит в архиве релиза и в `packaging/` репозитория —
+там же `mnemo.toml.example`.
 
 ```sh
-systemctl enable --now ya-mnemo-db ya-mnemo
+systemctl enable --now ya-mnemo
 systemctl status ya-mnemo
 journalctl -u ya-mnemo -f          # структурированный JSON-лог, один запрос — одна строка
 ```
