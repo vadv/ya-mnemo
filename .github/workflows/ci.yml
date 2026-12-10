@@ -6,11 +6,10 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  # Тот же контейнер, что и локально: см. compose.test.yaml и `make db-reset`.
-  MNEMO_TEST_DATABASE_URL: postgres://mnemo:mnemo@127.0.0.1:55432/mnemo_test
-  # Приёмочные тесты обязаны выполниться: тихий пропуск без базы — это
-  # зелёный прогон, который ничего не проверил.
-  MNEMO_REQUIRE_TEST_DB: "1"
+  # URL тестовой базы и MNEMO_REQUIRE_TEST_DB задаёт сама цель `test-db`
+  # в Makefile — один механизм для локального прогона и CI. Здесь их быть
+  # не должно: на шаге `make test` контейнер ещё не поднят, и приёмочные
+  # упали бы на «connection refused» вместо пропуска.
   # Инкрементальная компиляция экономит больше, чем стоит в кэше.
   CARGO_INCREMENTAL: "1"
 
