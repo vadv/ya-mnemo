@@ -1,6 +1,6 @@
 ---
 name: mnemo
-description: How this project's mnemo knowledge base works — the mnemo_search / mnemo_get / mnemo_list / mnemo_put tools. Use when the answer may already be written down (past decisions, vendor behaviour, fixes, runbooks), when the user asks what changed recently, or when a stored note turns out to be wrong.
+description: How this project's mnemo knowledge base works — the mnemo_search / mnemo_get / mnemo_list / mnemo_put tools. Open it when the answer may already be written down, when the user asks what changed recently, when a stored note is wrong, when the user approves a plan you are about to implement, when you have research or a decision worth keeping, or before you finish work that produced one.
 ---
 
 # mnemo knowledge base
@@ -9,6 +9,27 @@ The bank holds what the repository does not: design notes with their reasoning, 
 vendor quirks, runbooks. Documents are markdown keyed by path, so `sections/replication.md` is an
 ordinary key.
 
+
+## Record what the next session will need
+
+Test: would a future session waste work without this? A chosen approach and its
+reasons, research you did not get from the repository, a plan the user approved.
+If yes, record it. A small fix, a routine step, a passing observation — no.
+
+1. Look in `.mnemo/` first; the same work may already be recorded.
+2. Write `.mnemo/<slug>.md`: goal, why, scope and non-goals, decisions with
+   their reasons, current state, next step, sources. An initiative goes in
+   before the code; research goes in while it is still fresh.
+3. Send it to the bank: `mnemo_put` with `path = .mnemo/<slug>.md`. The file is
+   read from disk, so nothing is written twice.
+
+The file is the source of truth: a human reads it in diffs, the next session
+reads it instead of starting over. When the recorded work changes or completes,
+edit the same file, note what was superseded and why, and send it again. Never
+create a second file for the same work.
+
+Before you finish: if the test above said yes, the task is not done until the
+file is written and `mnemo_put` has succeeded.
 ## Retrieving
 
 - Start with `mnemo_search`: hybrid dense + full-text, so a Russian query finds English text and
@@ -27,9 +48,10 @@ ordinary key.
 
 ## Storing
 
-- `mnemo_put <key> <markdown>` for a decision with its reasoning, a finding, a runbook, a
-  correction. Processing is asynchronous: `mnemo_list` shows `pending` until the document is
-  `ready`, and only then does search reach it.
+- `mnemo_put` reads the file from disk when given `path`, and takes markdown directly
+  otherwise. Processing is asynchronous: `mnemo_list` shows `pending` until the document is
+  `ready`, and only then does search reach it — a document you just put is absent from search
+  by design, not missing.
 - This is also the correction mechanism: when a retrieved document proves wrong or stale, put a
   document stating what it claimed and what is actually true. The newer revision supersedes it.
 

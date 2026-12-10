@@ -1,0 +1,71 @@
+---
+name: mnemo
+description: How this project's mnemo knowledge base works — the mnemo_search / mnemo_get / mnemo_list / mnemo_put tools. Open it when the answer may already be written down, when the user asks what changed recently, when a stored note is wrong, when the user approves a plan you are about to implement, when you have research or a decision worth keeping, or before you finish work that produced one.
+---
+
+# mnemo knowledge base
+
+The bank holds what the repository does not: design notes with their reasoning, past decisions,
+vendor quirks, runbooks. Documents are markdown keyed by path, so `sections/replication.md` is an
+ordinary key.
+
+
+## Record what the next session will need
+
+Test: would a future session waste work without this? A chosen approach and its
+reasons, research you did not get from the repository, a plan the user approved.
+If yes, record it. A small fix, a routine step, a passing observation — no.
+
+1. Look in `.mnemo/` first; the same work may already be recorded.
+2. Write `.mnemo/<slug>.md`: goal, why, scope and non-goals, decisions with
+   their reasons, current state, next step, sources. An initiative goes in
+   before the code; research goes in while it is still fresh.
+3. Send it to the bank: `mnemo_put` with `path = .mnemo/<slug>.md`. The file is
+   read from disk, so nothing is written twice.
+
+The file is the source of truth: a human reads it in diffs, the next session
+reads it instead of starting over. When the recorded work changes or completes,
+edit the same file, note what was superseded and why, and send it again. Never
+create a second file for the same work.
+
+Before you finish: if the test above said yes, the task is not done until the
+file is written and `mnemo_put` has succeeded.
+## Retrieving
+
+- Start with `mnemo_search`: hybrid dense + full-text, so a Russian query finds English text and
+  vice versa. The result is JSON — `found`, `doc_count`, and `items[]` with `doc`, `chunk`, `tokens`,
+  `updated`, `status`, `section`, `snippet` and `truncated`; a snippet is a passage, not the document.
+- Narrow with `path_prefix` ("adpg18/") when the project inside the bank is already known, and with
+  `since` (a date) for what changed after the last session. `updated` on a hit says when the fact was
+  written — trust it over your recollection, and say so when it is old.
+- `mnemo_outline <key>` before `mnemo_get` on a long document: sections with their chunk numbers,
+  cheap enough to always ask first.
+
+- `mnemo_get <key>` when the snippet is the right passage but the answer needs what surrounds it.
+  Long documents arrive in parts; the tail names the offset to continue from.
+- `mnemo_list` for coverage and recency. Every line is path, title, status and last change — enough
+  to decide what to read in full without opening it.
+
+## Storing
+
+- `mnemo_put` reads the file from disk when given `path`, and takes markdown directly
+  otherwise. Processing is asynchronous: `mnemo_list` shows `pending` until the document is
+  `ready`, and only then does search reach it — a document you just put is absent from search
+  by design, not missing.
+- This is also the correction mechanism: when a retrieved document proves wrong or stale, put a
+  document stating what it claimed and what is actually true. The newer revision supersedes it.
+
+## Not for
+
+- The conversation itself — session history is not the bank.
+- Secrets: the service key lives outside the prompt. Never write a key or a password into a
+  document, and never ask the user to paste one into a tool argument.
+- Bulk copies of repository files. The bank is for knowledge, not for mirroring source.
+
+## When it fails
+
+- `key rejected (401)` — the key was revoked or is wrong; the user has to issue a new one.
+- `not allowed (403)` — an admin operation with a bank-scoped key.
+- `bank or document not found (404)` — wrong bank or key; `mnemo_list` shows what exists.
+- `no bank for this directory` — the project has no `.pi/mnemo.json`; the bank belongs to the
+  project, not the machine.

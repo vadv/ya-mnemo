@@ -117,7 +117,7 @@ function docPath(bank: string, key: string): string {
 	return bankDocPath(bank, "documents", key);
 }
 
-/** Тот же путь, но с 중간ним сегментом: `/outline/`, чтобы не спорить с `{*key}` в роутере. */
+/** Тот же путь, но с промежуточным сегментом: `/outline/`, чтобы не спорить с `{*key}` в роутере. */
 function bankDocPath(bank: string, section: string, key: string): string {
 	return `/v1/banks/${encodeURIComponent(bank)}/${section}/${key
 		.split("/")
@@ -434,29 +434,42 @@ export default function mnemoExtension(pi: ExtensionAPI) {
 		name: "mnemo_put",
 		label: "mnemo: put document",
 		description:
-			"Store durable knowledge in the bank: a decision and its reasoning, a finding, a runbook, a " +
-			"vendor quirk. The body is markdown as-is; the key is a string and slashes are fine, so " +
-			"sections/replication.md is a valid key. " +
+			"Store durable knowledge in the bank: an approved plan, a decision and its reasoning, a finding, a " +
+			"runbook, a vendor quirk. " +
+			"Record an approved plan or a durable finding under .mnemo/<slug>.md before implementing it — the file " +
+			"survives the session, and the next session reads it instead of starting over. " +
+			"The body is markdown as-is, or `path` reads it from a file in the project; slashes in a key are fine, so " +
+			".mnemo/pg-proba-pooler.md is a valid key. " +
 			"This is also the correction mechanism: when a retrieved document turns out to be wrong, put a " +
 			"document saying what it claimed and what is true — the newer revision supersedes it. " +
 			"Not for the conversation itself: processing is asynchronous, and the document becomes " +
 			"searchable once mnemo_list shows status=ready.",
-		promptSnippet: "Upload a document into the knowledge base",
+		promptSnippet: "Record a decision, finding or approved plan in the knowledge base",
 		promptGuidelines: [
-			"Use mnemo_put to record a decision, finding or correction worth keeping, and when a stored document proves wrong.",
+			"Use mnemo_put to record an approved plan or a durable finding under .mnemo/<slug>.md before implementing it; the mnemo skill has the format.",
 		],
 		annotations: { destructiveHint: false, idempotentHint: true },
 		parameters: Type.Object({
-			key: Type.String({ description: "Document key" }),
-			markdown: Type.String({ description: "Markdown content" }),
+			key: Type.Optional(Type.String({ description: "Document key; defaults to `path`" })),
+			markdown: Type.Optional(Type.String({ description: "Markdown content" })),
+			path: Type.Optional(
+				Type.String({ description: "File in the project to read and send, e.g. .mnemo/pooler-index-move.md" }),
+			),
 			bank: Type.Optional(Type.String()),
 		}),
 		async execute(_id, params, signal, _onUpdate, ctx) {
 			const { cred, bank } = target(ctx, params.bank);
+			const root = projectRoot(ctx.cwd);
+			// Путь файла дешевле, чем перепечатать содержимое в аргумент: одно движение вместо двух.
+			const markdown = params.path ? readFileSync(join(root, params.path), "utf8") : params.markdown;
+			const key = params.key ?? params.path;
+			if (!key || !markdown) {
+				throw new MnemoError("mnemo_put needs `path`, or `key` with `markdown`");
+			}
 			const res = (await call(
 				cred,
-				docPath(bank, params.key),
-				{ method: "PUT", headers: { "content-type": "text/markdown" }, body: params.markdown },
+				docPath(bank, key),
+				{ method: "PUT", headers: { "content-type": "text/markdown" }, body: markdown },
 				signal,
 			)) as { status: string; generation: number; unchanged: boolean };
 			return {
@@ -464,12 +477,12 @@ export default function mnemoExtension(pi: ExtensionAPI) {
 					{
 						type: "text",
 						text: res.unchanged
-							? `${params.key}: content unchanged`
-							: `${params.key}: accepted, status ${res.status}, revision ${res.generation}. ` +
+							? `${key}: content unchanged`
+							: `${key}: accepted, status ${res.status}, revision ${res.generation}. ` +
 								`Readiness: mnemo_list with status=ready.`,
 					},
 				],
-				details: { key: params.key, status: res.status, generation: res.generation },
+				details: { key, status: res.status, generation: res.generation },
 			};
 		},
 	});
