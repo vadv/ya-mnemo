@@ -45,8 +45,8 @@ dnf install pgvector_pgvector16 postgresql-server     # RHEL-семейство
 весами и проверяем хэши:
 
 ```sh
-install -d /var/lib/mnemo/models/bge-m3/1_Pooling
-cd /var/lib/mnemo/models/bge-m3
+install -d /ya-mnemo/models/bge-m3/1_Pooling
+cd /ya-mnemo/models/bge-m3
 BASE=https://huggingface.co/Bylaw/BAAI-bge-m3/resolve/main
 curl -L -O $BASE/config.json -O $BASE/tokenizer.json -O $BASE/model.safetensors
 curl -L -o 1_Pooling/config.json $BASE/1_Pooling/config.json
@@ -58,8 +58,43 @@ sha256sum model.safetensors tokenizer.json
 
 ## Установка
 
-Готовый архив — из релизов репозитория (собираются по тэгу `v*`, Linux
-x86-64 и aarch64, Ubuntu 26.04):
+Всё живёт на отдельном LVM-разделе: 10 GB хватает на веса (2.2 GB), WAL и
+корпус. Имена юнитов, пользователя и каталогов — с одним префиксом
+`ya-mnemo`, чтобы на хосте было видно, чьё это.
+
+### Раздел и кластер PostgreSQL
+
+```sh
+sudo lvcreate -n ya-mnemo -L 10G ubuntu-vg        # VG — из `sudo vgs`
+sudo mkfs.ext4 -L ya-mnemo /dev/ubuntu-vg/ya-mnemo
+sudo mkdir -p /ya-mnemo && sudo mount /dev/ubuntu-vg/ya-mnemo /ya-mnemo
+UUID=$(sudo blkid -s UUID -o value /dev/ubuntu-vg/ya-mnemo)
+echo "UUID=$UUID /ya-mnemo ext4 defaults,noatime 0 2" | sudo tee -a /etc/fstab
+
+sudo apt install postgresql-18 postgresql-18-pgvector
+sudo pg_ctlcluster 18 main stop && sudo systemctl disable --now postgresql
+
+sudo install -d -o postgres -g postgres -m 0700 /ya-mnemo/data
+sudo -u postgres /usr/lib/postgresql/18/bin/initdb -D /ya-mnemo/data/postgresql \
+  --encoding=UTF8 --locale=C.UTF-8 --auth-local=trust --auth-host=scram-sha-256
+```
+
+Кластер слушает только loopback. Порт свободный: в `postgresql.conf` задайте
+`listen_addresses = '127.0.0.1'` и `port` (проверьте `ss -ltn` — 5432 держит
+системный кластер, 5433 часто занимает чужой процесс). В `pg_hba.conf` для
+`host` оставьте `scram-sha-256`.
+
+Кластер поднимает `ya-mnemo-db.service`. Роль и база создаются суперюзера:
+`create extension` обычному пользователю не даёт, а миграции при старте
+выполняют `create extension if not exists vector`.
+
+```sh
+sudo -u postgres psql -p PORT -d postgres -c "create role mnemo login password '…'"
+sudo -u postgres psql -p PORT -d postgres -c "create database mnemo owner mnemo"
+sudo -u postgres psql -p PORT -d mnemo    -c "create extension vector"
+```
+
+### Бинарь, конфиг, веса
 
 ```sh
 curl -LO https://github.com/vadv/ya-mnemo/releases/latest/download/mnemo-0.1.0-x86_64-unknown-linux-gnu.tar.gz
@@ -67,65 +102,39 @@ sha256sum -c mnemo-0.1.0-x86_64-unknown-linux-gnu.tar.gz.sha256
 tar xzf mnemo-0.1.0-x86_64-unknown-linux-gnu.tar.gz
 cd mnemo-0.1.0-x86_64-unknown-linux-gnu
 
-install -m 0755 mnemo /usr/local/bin/mnemo
-install -D -m 0644 mnemo.toml.example /etc/mnemo/mnemo.toml
-install -D -m 0644 mnemo.service /etc/systemd/system/mnemo.service
-useradd --system --no-create-home --shell /usr/sbin/nologin mnemo
-install -d -o mnemo -g mnemo /var/lib/mnemo/models
+sudo useradd --system --no-create-home --shell /usr/sbin/nologin ya-mnemo
+sudo install -d -o ya-mnemo -g ya-mnemo /ya-mnemo/bin /ya-mnemo/etc
+sudo install -m 0755 mnemo /ya-mnemo/bin/mnemo
+sudo install -m 0600 mnemo.toml.example /ya-mnemo/etc/mnemo.toml
+sudo install -m 0644 ya-mnemo.service ya-mnemo-db.service /etc/systemd/system/
+sudo install -d -o ya-mnemo -g ya-mnemo /ya-mnemo/models/bge-m3/1_Pooling
 ```
 
-В архиве — бинарь, пример конфига, systemd-юнит и `sha256sum`. Своя сборка —
-`cargo build --release`, Rust нужен только на этом шаге.
+Своя сборка — `cargo build --release`, Rust нужен только на этом шаге.
+Веса — в `/ya-mnemo/models/bge-m3` (см. «Модель»).
 
-Конфиг — только пути и лимиты, секретов в нём нет:
+Конфиг `/ya-mnemo/etc/mnemo.toml` — только пути и лимиты:
 
 ```toml
-database_url = "postgres://mnemo@127.0.0.1:5432/mnemo"
-model_dir    = "/var/lib/mnemo/models/bge-m3"
+database_url = "postgres://mnemo:PASSWORD@127.0.0.1:PORT/mnemo"
+model_dir    = "/ya-mnemo/models/bge-m3"
 cpu_threads  = 8            # по CPU quota процесса, а не по числу logical CPUs
 ```
 
 `cpu_threads` в контейнере или cgroup-лимите берите из quota: Rayon заведёт
 столько потоков, сколько указано, и на 4 ядрах с quota 2 сервис отберёт CPU у
-соседей. `database_url` можно не писать в файл, а задать `MNEMO_DATABASE_URL`.
-
-Остальные параметры со значениями по умолчанию — в `mnemo.toml.example`.
+соседей. Секретов в конфиге нет: API-ключи лежат хэшами в PostgreSQL.
 
 ### systemd
 
-Юнит лежит в архиве релиза как `mnemo.service`; то же содержимое:
-
-```ini
-# /etc/systemd/system/mnemo.service
-[Unit]
-Description=mnemo — база знаний для AI-агентов
-After=network-online.target postgresql.service
-Wants=network-online.target
-
-[Service]
-User=mnemo
-Group=mnemo
-ExecStart=/usr/local/bin/mnemo serve --config /etc/mnemo/mnemo.toml
-Environment=MNEMO_DATABASE_URL=postgres://mnemo@127.0.0.1:5432/mnemo
-Restart=on-failure
-RestartSec=5s
-# Остановка — graceful: readiness снимается, очередь остаётся в PostgreSQL.
-TimeoutStopSec=60
-KillSignal=SIGTERM
-# Процессу нужны только CPU и память; файловая система — на чтение.
-NoNewPrivileges=true
-ProtectSystem=strict
-ProtectHome=true
-ReadWritePaths=/var/lib/mnemo
-
-[Install]
-WantedBy=multi-user.target
-```
+Юниты лежат в архиве релиза и в `packaging/` репозитория:
+`ya-mnemo.service` (приложение) и `ya-mnemo-db.service` (кластер на
+`/ya-mnemo/data/postgresql`). Оба `enable`, порядок задаёт `Requires`.
 
 ```sh
-systemctl enable --now mnemo
-systemctl status mnemo
-journalctl -u mnemo -f          # структурированный JSON-лог, один запрос — одна строка
+systemctl enable --now ya-mnemo-db ya-mnemo
+systemctl status ya-mnemo
+journalctl -u ya-mnemo -f          # структурированный JSON-лог, один запрос — одна строка
 ```
 
 Миграции применяются на старте. Сервис открывает порт только после самопроверки
@@ -157,8 +166,9 @@ curl -s  localhost:8090/v1/status | jq    # модель, пул соедине�
 | `bank` | только свой банк: документы, поиск, статистика |
 
 Первый админский ключ выдаётся командой на машине с доступом к базе: у сервиса
-нет ни ключа по умолчанию, ни bootstrap-переменной в окружении.
-
+нет ни ключа по умолчанию, ни bootstrap-переменной в окружении. CLI-команды
+(`admin`, `search`, `ingest`) берут адрес базы из `--db URL` или из
+`MNEMO_DATABASE_URL` — из `mnemo.toml` они его не читают.
 ```sh
 mnemo admin create-key --scope admin --label 'первый админ'
 # mnemo_8f14c2e0a7b9d3...   полный ключ: показан один раз, в базе только sha256

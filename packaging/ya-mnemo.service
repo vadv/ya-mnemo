@@ -1,0 +1,33 @@
+# /etc/systemd/system/ya-mnemo.service — юнит приложения для прода-установки.
+#
+# Раскладка на отдельном LV /ya-mnemo: bin/mnemo, etc/mnemo.toml,
+# models/bge-m3, data/postgresql. См. ya-mnemo-db.service — тот же префикс.
+#
+# Конфиг памяти не задаётся здесь: jemalloc вшивает его компиляцией
+# (`.cargo/config.toml`, ключ JEMALLOC_SYS_WITH_MALLOC_CONF):
+#   dirty_decay_ms:30000,muzzy_decay_ms:30000,background_thread:true,metadata_thp:auto
+# Секретов в конфиге нет: API-ключи хранятся хэшами в PostgreSQL,
+# выдаются `mnemo admin create-key`.
+[Unit]
+Description=ya-mnemo — база знаний для AI-агентов
+After=network-online.target ya-mnemo-db.service
+Wants=network-online.target ya-mnemo-db.service
+Requires=ya-mnemo-db.service
+
+[Service]
+User=ya-mnemo
+Group=ya-mnemo
+ExecStart=/ya-mnemo/bin/mnemo serve --config /ya-mnemo/etc/mnemo.toml
+Restart=on-failure
+RestartSec=5s
+# Остановка graceful: readiness снимается, очередь остаётся в PostgreSQL.
+TimeoutStopSec=60
+KillSignal=SIGTERM
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/ya-mnemo
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

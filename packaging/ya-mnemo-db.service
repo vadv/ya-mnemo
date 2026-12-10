@@ -1,0 +1,19 @@
+# ya-mnemo: PostgreSQL 18 + pgvector. Кластер на отдельном LV, только loopback:5440.
+# Системный postgresql.service пакетом остановлен и отключён — кластер один.
+[Unit]
+Description=ya-mnemo: PostgreSQL 18 + pgvector (/ya-mnemo/data/postgresql)
+After=network.target ya\x2dmnemo.mount
+Requires=ya\x2dmnemo.mount
+
+[Service]
+Type=notify
+User=postgres
+Group=postgres
+ExecStart=/usr/lib/postgresql/18/bin/postgres -D /ya-mnemo/data/postgresql
+ExecReload=/usr/lib/postgresql/18/bin/pg_ctl -D /ya-mnemo/data/postgresql reload
+KillSignal=SIGINT
+TimeoutStopSec=5min
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

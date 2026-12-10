@@ -49,15 +49,20 @@ jobs:
           mkdir -p "$out"
           cp "target/$target/release/mnemo" "$out/mnemo"
           strip "$out/mnemo" || true          # на кросс-таргетах strip из профиля может не сработать
-          cp mnemo.toml.example packaging/mnemo.service README.md "$out/"
+          cp mnemo.toml.example README.md "$out/"
+          cp packaging/ya-mnemo.service packaging/ya-mnemo-db.service "$out/"
           tar -C dist -czf "$out.tar.gz" "$(basename "$out")"
           ( cd dist && sha256sum "$(basename "$out").tar.gz" > "$(basename "$out").sha256" )
           ls -lh dist
 
+      # Только файлы: dist/* попал бы и в распакованный каталог, а
+      # `gh release create` спотыкается о каталог на загрузке ассета.
       - uses: actions/upload-artifact@v4
         with:
           name: mnemo-${{ matrix.target }}
-          path: dist/*
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
 
   publish:
     needs: build
