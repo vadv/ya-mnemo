@@ -73,12 +73,12 @@ async fn main() -> anyhow::Result<()> {
                  mnemo qsql \"запрос\" [--bank B] готовый SQL-запрос с вектором\n  \
                 mnemo serve --config FILE        HTTP-сервис (document worker + поиск)\n  \
                  mnemo ingest --corpus DIR       загрузить корпус в базу\n  \
-                 mnemo search ЗАПРОС [--bank B] [--limit N]    поиск из CLI\n  \
+                 mnemo search ЗАПРОС [--bank B] [--limit N]    поиск из CLI\n  \n                 mnemo search --url URL --key K ЗАПРОС  поиск через сервис: модель не нужна\n  \
                  mnemo eval --labels F           Recall@k и nDCG@k по ручной разметке\n  \
                  mnemo admin create-key [--scope admin|bank] [--bank B] [--label L]\n  \
                  mnemo admin list-keys\n  \
                  mnemo admin revoke-key <UUID>\n\n\
-                 общие: --model DIR --db URL --min N --max N"
+                 общие: --model DIR --db URL --min N --max N --url URL --key K"
             );
             std::process::exit(2);
         }
@@ -95,6 +95,9 @@ struct Opts {
     corpus: Option<PathBuf>,
     labels: Option<PathBuf>,
     config: Option<PathBuf>,
+    /// Адрес сервиса: если задан, CLI работает по сети и не грузит модель.
+    url: Option<String>,
+    key: Option<String>,
     scope: Option<String>,
     label: Option<String>,
     positional: Vec<String>,
@@ -112,6 +115,8 @@ impl Opts {
             corpus: None,
             labels: None,
             config: None,
+            url: None,
+            key: None,
             scope: None,
             label: None,
             positional: vec![],
@@ -124,13 +129,15 @@ impl Opts {
                 "--db" => o.db = value(),
                 "--min" => o.min = value().parse().unwrap(),
                 "--max" => o.max = value().parse().unwrap(),
-                "--bank" => o.bank = Some(value()),
+                "--bank" | "-b" => o.bank = Some(value()),
                 "--limit" => o.limit = value().parse().ok(),
                 "--corpus" => o.corpus = Some(PathBuf::from(value())),
                 "--labels" => o.labels = Some(PathBuf::from(value())),
                 "--scope" => o.scope = Some(value()),
                 "--label" => o.label = Some(value()),
                 "--config" | "-c" => o.config = Some(PathBuf::from(value())),
+                "--url" => o.url = Some(value()),
+                "--key" => o.key = Some(value()),
                 other => o.positional.push(other.to_string()),
             }
         }
@@ -679,12 +686,61 @@ async fn eval(o: &Opts) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Поиск из CLI: та же `hybrid_search`, что и в HTTP-сервисе, но без слушателя.
+/// Поиск через слушателя: веса модели нужны только там, где он работает.
+async fn search_via_api(
+    url: &str,
+    key: &str,
+    bank: Option<&str>,
+    text: &str,
+    limit: i32,
+) -> anyhow::Result<()> {
+    let bank = bank.ok_or_else(|| anyhow::anyhow!("нужен банк: --bank или -b"))?;
+    let url = format!("{}/v1/banks/{bank}/search", url.trim_end_matches('/'));
+    let mut res = ureq::post(&url)
+        .header("authorization", format!("Bearer {key}"))
+        .send_json(serde_json::json!({ "query": text, "limit": limit }))?;
+    let res: serde_json::Value = serde_json::from_str(&res.body_mut().read_to_string()?)?;
+    let items = res["items"].as_array().cloned().unwrap_or_default();
+    if items.is_empty() {
+        println!("ничего не найдено");
+        return Ok(());
+    }
+    println!("запрос: {text}");
+    for (i, it) in items.iter().enumerate() {
+        println!(
+            "\n#{} {} #{} — {} токенов",
+            i + 1,
+            it["document_key"].as_str().unwrap_or("?"),
+            it["chunk_no"].as_i64().unwrap_or(0),
+            it["tokens"].as_i64().unwrap_or(0)
+        );
+        let head = it["heading_path"].as_str().unwrap_or("");
+        if !head.is_empty() {
+            println!("{head}");
+        }
+        println!("{}", it["markdown"].as_str().unwrap_or("").trim());
+    }
+    Ok(())
+}
+
+/// Поиск из CLI: через сервис по сети, если задан `--url` (или `MNEMO_BASE_URL`), иначе локально.
 ///
-/// Нужен для отладки и для проверок «находит ли корпус» без curl и psql.
+/// Локальный путь годится для отладки и проверок «находит ли корпус»; он требует веса модели
+/// рядом. Сетевой работает там, где модели нет: запрос кодирует сервис.
 async fn search_cmd(o: &Opts) -> anyhow::Result<()> {
     let text = o.arg(0)?;
     let limit = o.limit.unwrap_or(8).min(50) as i32;
+
+    let url = o.url.clone().or_else(|| std::env::var("MNEMO_BASE_URL").ok());
+    if let Some(url) = url {
+        let key = o
+            .key
+            .clone()
+            .or_else(|| std::env::var("MNEMO_API_KEY").ok())
+            .filter(|k| !k.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("нужен ключ: --key или MNEMO_API_KEY"))?;
+        return search_via_api(&url, &key, o.bank.as_deref(), &text, limit).await;
+    }
 
     let (tok, enc) = embed::load_pair(&o.model)?;
     let t0 = std::time::Instant::now();

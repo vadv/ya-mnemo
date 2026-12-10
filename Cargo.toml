@@ -32,6 +32,7 @@ rayon = "1.7"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
 tokio-postgres = { version = "0.7", features = ["with-time-0_3", "with-uuid-1"] }
 time = { version = "0.3", features = ["formatting", "parsing", "macros"] }
+ureq = { version = "3.6.0", default-features = false, features = ["json"] }
 
 [profile.release]
 debug = false

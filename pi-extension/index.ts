@@ -6,20 +6,20 @@
  * сервиса. Строки, которые читает модель, — на английском; комментарии —
  * по-русски, потому что читают их разработчики.
  *
- * Банк — у директории, а не у машины: проект задаёт его в `.pi/mnemo.json`,
- * адрес и ключ по умолчанию лежат в `~/.config/mnemo/credentials.json`.
+ * Всё, что нужно агенту, живёт в его репозитории: банк, адрес и ключ — в
+ * `.pi/mnemo.json`, само расширение — в `.pi/extensions/mnemo`. Ничего вне
+ * проекта не читается и не пишется.
  * Настройка подробнее — в README.md рядом.
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { existsSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
 type Settings = { baseUrl?: string; apiKey?: string; bank?: string };
 
-const GLOBAL_PATH = join(homedir(), ".config", "mnemo", "credentials.json");
+/** Файл настройки в корне проекта: банк, адрес, ключ. */
 const PROJECT_FILE = join(".pi", "mnemo.json");
 
 /** Ближайший каталог с `.git`; если его нет — сама рабочая директория. */
@@ -50,18 +50,18 @@ class MnemoError extends Error {}
 /**
  * Адрес, ключ и банк.
  *
- * Приоритет по каждому полю отдельно: переменные окружения → файл проекта →
- * глобальный файл. Проектный файл нужен потому, что банк у каждого проекта
- * свой: одна машина держит много банков, и «один на всех» заставил бы агента
- * писать в чужой контекст.
+ * Приоритет по каждому полю: переменные окружения → файл проекта. Ничего вне
+ * репозитория расширение не читает: банк, адрес и ключ живут в `.pi/mnemo.json`
+ * этого проекта, потому что банк у каждого свой — одна машина держит много
+ * банков, и «один на всех» заставил бы агента писать в чужой контекст.
  *
  * Читается на каждый вызов, а не при загрузке расширения: сессия может
  * сменить рабочую директорию, а без настройки pi должен запускаться
  * нормально, а не падать на старте.
  */
 function settings(ctx: ExtensionContext): Required<Settings> {
-	const project = readJson(join(projectRoot(ctx.cwd), PROJECT_FILE));
-	const global = readJson(GLOBAL_PATH);
+	const file = join(projectRoot(ctx.cwd), PROJECT_FILE);
+	const project = readJson(file);
 	const fromEnv: Settings = {
 		baseUrl: process.env.MNEMO_BASE_URL,
 		apiKey: process.env.MNEMO_API_KEY,
@@ -69,22 +69,21 @@ function settings(ctx: ExtensionContext): Required<Settings> {
 	};
 
 	const pick = (field: keyof Settings): string | undefined =>
-		fromEnv[field] ?? project[field] ?? global[field];
+		fromEnv[field] ?? project[field];
 
 	const baseUrl = pick("baseUrl");
 	const apiKey = pick("apiKey");
 	const bank = pick("bank");
 	if (!baseUrl || !apiKey) {
 		throw new MnemoError(
-			`mnemo: no service address or key. Expected {"baseUrl":"http://host:8090","apiKey":"mnemo_…"} ` +
-				`in ${GLOBAL_PATH} (or the project's ${PROJECT_FILE}), or the MNEMO_BASE_URL/MNEMO_API_KEY ` +
-				`environment variables.`,
+			`mnemo: no service address or key. Put {"baseUrl":"http://host:8090","apiKey":"mnemo_…"} ` +
+				`into ${file}, or use the MNEMO_BASE_URL/MNEMO_API_KEY environment variables.`
 		);
 	}
 	if (!bank) {
 		throw new MnemoError(
-			`mnemo: no bank for this directory. Put {"bank":"…"} into ` +
-				`${join(projectRoot(ctx.cwd), PROJECT_FILE)} — the bank belongs to the project, not the machine.`,
+			`mnemo: no bank for this directory. Put {"bank":"…"} into ${file} — the bank ` +
+				`belongs to the project, not the machine.`
 		);
 	}
 	return { baseUrl, apiKey, bank };
