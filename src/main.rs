@@ -13,6 +13,7 @@ mod migrate;
 mod obs;
 #[cfg(test)]
 mod e2e;
+mod render;
 mod service;
 #[cfg(test)]
 mod testing;
@@ -30,6 +31,12 @@ const DEFAULT_DB: &str = "postgres://127.0.0.1:5432/mnemo";
 /// Конфиг (`dirty_decay_ms`, `background_thread`, `metadata_thp`) задаётся не
 /// здесь, а на этапе сборки — `.cargo/config.toml`, ключ
 /// `JEMALLOC_SYS_WITH_MALLOC_CONF`: jemalloc-sys вшивает его компиляцией.
+///
+/// Только на Linux: там jemalloc держит память процесса с гигабайтными весами
+/// модели, а на macOS `background_thread` не поддерживается и аллокатор печатает
+/// об этом в stderr при каждом запуске. Mac — рабочее место и клиент к сервису,
+/// узкого места там нет, поэтому системный аллокатор.
+#[cfg(target_os = "linux")]
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
@@ -99,6 +106,9 @@ struct Opts {
     /// Адрес сервиса: если задан, CLI работает по сети и не грузит модель.
     url: Option<String>,
     key: Option<String>,
+    /// --color / --no-color перетирают автоопределение: цвет по умолчанию,
+    /// когда stdout — терминал.
+    color: Option<bool>,
     scope: Option<String>,
     label: Option<String>,
     positional: Vec<String>,
@@ -112,6 +122,7 @@ impl Opts {
             model: PathBuf::from(DEFAULT_MODEL),
             db: std::env::var("MNEMO_DATABASE_URL").unwrap_or_else(|_| DEFAULT_DB.to_string()),
             db_explicit: std::env::var("MNEMO_DATABASE_URL").is_ok(),
+            color: None,
             min: 400,
             max: 800,
             bank: None,
@@ -145,6 +156,8 @@ impl Opts {
                 "--config" | "-c" => o.config = Some(PathBuf::from(value())),
                 "--url" => o.url = Some(value()),
                 "--key" => o.key = Some(value()),
+                "--color" => o.color = Some(true),
+                "--no-color" => o.color = Some(false),
                 other => o.positional.push(other.to_string()),
             }
         }
@@ -856,6 +869,7 @@ async fn search_via_api(
     url: &str,
     key: &str,
     bank: Option<&str>,
+    color: Option<bool>,
     text: &str,
     limit: i32,
 ) -> anyhow::Result<()> {
@@ -873,19 +887,38 @@ async fn search_via_api(
         return Ok(());
     }
     println!("запрос: {text}");
+    let color_on = render::decide(color);
     for (i, it) in items.iter().enumerate() {
         println!(
-            "\n#{} {} #{} — {} токенов",
-            i + 1,
-            it["document_key"].as_str().unwrap_or("?"),
-            it["chunk_no"].as_i64().unwrap_or(0),
-            it["tokens"].as_i64().unwrap_or(0)
+            "\n{}",
+            render::rule(
+                &format!("{} · {}", i + 1, it["document_key"].as_str().unwrap_or("?")),
+                color_on
+            )
         );
+        // Место в документе печатаем только у вложенного breadcrumb: одиночный
+        // заголовок и так первой строкой идёт в теле чанка.
         let head = it["heading_path"].as_str().unwrap_or("");
-        if !head.is_empty() {
-            println!("{head}");
-        }
-        println!("{}", it["markdown"].as_str().unwrap_or("").trim());
+        let nested = if head.contains(" > ") {
+            format!(" · {head}")
+        } else {
+            String::new()
+        };
+        println!(
+            "{}",
+            render::meta(
+                &format!(
+                    "чанк {} · {} токенов{nested}",
+                    it["chunk_no"].as_i64().unwrap_or(0),
+                    it["tokens"].as_i64().unwrap_or(0)
+                ),
+                color_on
+            )
+        );
+        println!(
+            "{}",
+            render::markdown(it["markdown"].as_str().unwrap_or("").trim(), color_on)
+        );
     }
     Ok(())
 }
@@ -901,7 +934,7 @@ async fn search_cmd(o: &Opts) -> anyhow::Result<()> {
     let cred = cli::resolve(o.url.clone(), o.key.clone(), o.bank.clone());
     if cred.base_url.is_some() {
         let (url, key) = cred.service()?;
-        return search_via_api(url, key, cred.bank.as_deref(), &text, limit).await;
+        return search_via_api(url, key, cred.bank.as_deref(), o.color, &text, limit).await;
     }
 
     let (tok, enc) = embed::load_pair(&o.model)?;
