@@ -896,19 +896,11 @@ async fn search_via_api(
                 color_on
             )
         );
-        // Место в документе печатаем только у вложенного breadcrumb: одиночный
-        // заголовок и так первой строкой идёт в теле чанка.
-        let head = it["heading_path"].as_str().unwrap_or("");
-        let nested = if head.contains(" > ") {
-            format!(" · {head}")
-        } else {
-            String::new()
-        };
         println!(
             "{}",
             render::meta(
                 &format!(
-                    "чанк {} · {} токенов{nested}",
+                    "чанк {} · {} токенов",
                     it["chunk_no"].as_i64().unwrap_or(0),
                     it["tokens"].as_i64().unwrap_or(0)
                 ),
