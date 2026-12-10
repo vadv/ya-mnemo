@@ -51,6 +51,8 @@ pub const MAX_KEY_BYTES: usize = 1024;
         DocumentList,
         DocumentState,
         DocumentSummary,
+        Outline,
+        OutlineChunk,
         SearchResponse,
         SearchItem,
         ServiceStatus,
@@ -88,6 +90,7 @@ pub fn router(state: Arc<super::service::AppState>) -> Router<()> {
         .route("/v1/admin/keys/{id}", delete(revoke_key))
         .route("/v1/banks/{bank}/stats", get(bank_stats))
         .route("/v1/banks/{bank}/search", post(search))
+        .route("/v1/banks/{bank}/outline/{*key}", get(outline))
         .route(
             "/v1/banks/{bank}/documents",
             get(list_documents).post(post_document),
@@ -736,6 +739,87 @@ fn document_summary(r: &Row) -> DocumentSummary {
     }
 }
 
+/// Очертания документа: заголовки с номерами чанков. Нужны, чтобы прочитать
+/// один раздел, а не тянуть в контекст весь файл по 24k за вызов.
+#[derive(serde::Serialize, ToSchema)]
+struct Outline {
+    bank: String,
+    key: String,
+    title: String,
+    status: String,
+    updated_at: Option<String>,
+    chunks: Vec<OutlineChunk>,
+}
+
+#[derive(serde::Serialize, ToSchema)]
+struct OutlineChunk {
+    chunk_no: i32,
+    /// Путь заголовков до чанка: где он лежит в документе.
+    section: String,
+    tokens: i32,
+    /// Первое предложение: по нему решают, открывать ли чанк.
+    preview: String,
+}
+
+#[utoipa::path(
+    get, path = "/v1/banks/{bank}/outline/{key}",
+    params(("bank" = String, Path), ("key" = String, Path)),
+    responses((status = 200, body = Outline), (status = 404, body = ErrorBody))
+)]
+async fn outline(
+    State(s): State<Arc<super::service::AppState>>,
+    id: axum::extract::Extension<crate::auth::Identity>,
+    Path((bank, key)): Path<(String, String)>,
+) -> Result<Json<Outline>, ApiError> {
+    id.require_bank(&bank)?;
+    let client = &mut s.client().await?;
+    let doc = client
+        .query_opt(
+            "select d.key, d.title, d.status, d.updated_at
+               from documents d join banks b on b.id = d.bank_id
+              where b.key = $1 and d.key = $2",
+            &[&bank, &key],
+        )
+        .await?;
+    let Some(doc) = doc else {
+        return Err(ApiError::NotFound(
+            "document_not_found",
+            format!("документ {bank}/{key} не найден"),
+        ));
+    };
+    let rows = client
+        .query(
+            // Первая строка чанка — breadcrumb заголовков, и он уже в section:
+            // превью берём со второй, иначе оно дублирует раздел.
+            r"select c.chunk_no, c.heading_path, c.tokens,
+                      left(regexp_replace(c.plain, '^[^\n]*\n', '', 'g'), 80) as preview
+                 from chunks c
+                 join documents d on d.id = c.document_id
+                        and d.active_generation = c.generation
+                 join banks b     on b.id = d.bank_id
+                where b.key = $1 and d.key = $2
+                order by c.chunk_no",
+            &[&bank, &key],
+        )
+        .await?;
+    Ok(Json(Outline {
+        bank,
+        key: doc.get("key"),
+        title: doc.get("title"),
+        status: doc.get("status"),
+        updated_at: fmt_ts(doc.get("updated_at")),
+        chunks: rows
+            .iter()
+            .map(|r| OutlineChunk {
+                chunk_no: r.get("chunk_no"),
+                section: r.get("heading_path"),
+                tokens: r.get("tokens"),
+                preview: r.get("preview"),
+            })
+            .collect(),
+    }))
+}
+
 #[utoipa::path(
     get, path = "/v1/banks/{bank}/documents/{key}",
     params(("bank" = String, Path), ("key" = String, Path)),
@@ -976,6 +1060,12 @@ struct SearchRequest {
     limit: Option<i64>,
     #[serde(default)]
     max_tokens: Option<i64>,
+    /// Ключ документа начинается с этого: отсекает чужие подкаталоги банка.
+    #[serde(default)]
+    path_prefix: Option<String>,
+    /// Документ изменён не раньше этого: «что появилось после прошлой сессии».
+    #[serde(default)]
+    since: Option<String>,
 }
 
 #[derive(serde::Serialize, ToSchema)]
@@ -985,7 +1075,11 @@ struct SearchResponse {
     /// Сколько токенов заняли возвращённые чанки.
     returned_tokens: i64,
     /// Был ли результат ограничен бюджетом `max_tokens`.
+    /// Был ли результат ограничен бюджетом `max_tokens`.
     truncated: bool,
+    /// Сколько разных документов задела выдача: три чанка одного файла — это
+    /// одно место и три источника, и их нельзя путать.
+    doc_count: usize,
     items: Vec<SearchItem>,
 }
 
@@ -993,6 +1087,11 @@ struct SearchResponse {
 struct SearchItem {
     chunk_id: i64,
     document_key: String,
+    /// Состояние документа: чанк виден, но сам документ может быть в переваривании.
+    status: String,
+    /// Когда документ последний раз менялся. Без этого нельзя отличить «так и
+    /// есть» от «так было полгода назад» и приходится перепроверять по коду.
+    updated_at: Option<String>,
     generation: i32,
     chunk_no: i32,
     heading_path: String,
@@ -1072,12 +1171,26 @@ async fn search(
         .remove(0);
 
     let client = &mut s.client().await?;
-    // Сигнатура: (bank, query, vector, limit, rrf_k, candidates).
+    // Сигнатура: (bank, query, vector, limit, rrf_k, candidates, path_prefix, since).
+    let since = req
+        .since
+        .as_deref()
+        .map(|s| parse_ts(s, "since"))
+        .transpose()?;
+    let prefix = req.path_prefix.as_deref();
     let rows = client
         .query(
-            "select chunk_id, chunk_no, document_key, generation, heading_path, tokens, markdown
-             from hybrid_search($1, $2, $3::text::vector, $4, 60, 50)",
-            &[&bank, &req.query, &crate::db::vector_literal(&qvec), &limit],
+            "select chunk_id, chunk_no, document_key, generation, heading_path, tokens, markdown,
+                    doc_status, doc_updated_at
+             from hybrid_search($1, $2, $3::text::vector, $4, 60, 50, $5, $6)",
+            &[
+                &bank,
+                &req.query,
+                &crate::db::vector_literal(&qvec),
+                &limit,
+                &prefix,
+                &since,
+            ],
         )
         .await?;
 
@@ -1096,6 +1209,8 @@ async fn search(
         items.push(SearchItem {
             chunk_id: r.get(0),
             document_key: r.get(2),
+            status: r.get(7),
+            updated_at: fmt_ts(r.get(8)),
             generation: r.get(3),
             chunk_no: r.get(1),
             heading_path: r.get(4),
@@ -1124,6 +1239,12 @@ async fn search(
         query: req.query,
         returned_tokens: used,
         truncated,
+        doc_count: {
+            let mut keys: Vec<&str> = items.iter().map(|i| i.document_key.as_str()).collect();
+            keys.sort_unstable();
+            keys.dedup();
+            keys.len()
+        },
         items,
     }))
 }

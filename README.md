@@ -324,7 +324,8 @@ mnemo ingest --corpus /srv/corpus --db "$MNEMO_DATABASE_URL"
 | `GET /v1/banks/{bank}/stats` | документы по статусам, токены, `oldest_pending_at` |
 | `GET /v1/banks/{bank}/documents` | список документов, последние изменения сверху, `?since=&before=&status=&limit=` |
 | `GET/PUT/DELETE /v1/banks/{bank}/documents/{key}` | статус и текст / загрузить / удалить |
-| `POST /v1/banks/{bank}/search` | гибридный поиск |
+| `POST /v1/banks/{bank}/search` | гибридный поиск; `path_prefix`, `since`, `limit`, `max_tokens`. В каждом попадании — документ, чанк, раздел, `status` и `updated_at`, в корне — `doc_count` |
+| `GET /v1/banks/{bank}/outline/{key}` | заголовки документа с номерами чанков: чтобы открыть раздел, а не весь файл |
 | `GET/POST /v1/admin/keys`, `DELETE /v1/admin/keys/{id}` | выдача и отзыв ключей |
 
 Загрузка принимает тело до 10 MiB и Markdown в UTF-8. Тот же `content_hash`

@@ -446,6 +446,130 @@ async fn search_is_isolated_per_bank() {
     );
 }
 
+/// Выдача поиска говорит, когда факт записан, во сколько документов попала и
+/// умеет сужать выборку по пути и по времени.
+#[tokio::test]
+async fn search_reports_time_and_filters_by_path_and_since() {
+    let url = db!();
+    let _guard = db_lock().await;
+
+    let app = boot(url).await;
+    let state = app.state.clone();
+    assert_eq!(app.create_bank("fresh").await, StatusCode::CREATED);
+
+    app.upload(
+        "fresh",
+        "adpg18/notes.md",
+        "# Заметки ADPG\n\nФраза_для_проверки_времени_и_пути в выдаче поиска.\n",
+    )
+    .await;
+    wait_ready(&state, "fresh", "adpg18/notes.md", Duration::from_secs(20))
+        .await
+        .expect("документ готов");
+
+    // Время и статус есть у каждого чанка; doc_count считает документы.
+    let (status, body) = app
+        .post_json(
+            "/v1/banks/fresh/search",
+            r#"{"query":"фразя для проверки времени"}"#,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let json: serde_json::Value = serde_json::from_str(&body).expect("ответ — JSON");
+    let item = &json["items"][0];
+    assert_eq!(item["status"], "ready", "{item}");
+    assert!(
+        item["updated_at"]
+            .as_str()
+            .is_some_and(|s| s.ends_with('Z')),
+        "без времени факта поиск нельзя оценить на свежесть: {item}"
+    );
+    assert_eq!(json["doc_count"], 1, "{body}");
+
+    // path_prefix отсекает чужой подкаталог: запрос тот же, документ другой.
+    let (_, other) = app
+        .post_json(
+            "/v1/banks/fresh/search",
+            r#"{"query":"фразя для проверки времени","path_prefix":"1c/"}"#,
+        )
+        .await;
+    let other: serde_json::Value = serde_json::from_str(&other).expect("ответ — JSON");
+    assert_eq!(other["found"], serde_json::Value::Null);
+    assert_eq!(other["items"].as_array().map(Vec::len), Some(0), "{other}");
+
+    // since в будущем не оставляет ничего, а в прошлом — не режет.
+    let (_, future) = app
+        .post_json(
+            "/v1/banks/fresh/search",
+            r#"{"query":"фразя для проверки времени","since":"2099-01-01"}"#,
+        )
+        .await;
+    let future: serde_json::Value = serde_json::from_str(&future).expect("ответ — JSON");
+    assert_eq!(
+        future["items"].as_array().map(Vec::len),
+        Some(0),
+        "{future}"
+    );
+
+    let (_, past) = app
+        .post_json(
+            "/v1/banks/fresh/search",
+            r#"{"query":"фразя для проверки времени","since":"2000-01-01"}"#,
+        )
+        .await;
+    assert!(past.contains("notes.md"), "{past}");
+
+    // Нераспознанная дата — 400 с именем поля, а не 500 от PostgreSQL.
+    let (status, bad) = app
+        .post_json(
+            "/v1/banks/fresh/search",
+            r#"{"query":"фразя","since":"вчера"}"#,
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+    assert!(bad.contains("invalid_time"), "{bad}");
+}
+
+/// Очертания документа: заголовки с номерами чанков, чтобы открыть раздел,
+/// а не весь файл.
+#[tokio::test]
+async fn outline_lists_sections_with_chunk_numbers() {
+    let url = db!();
+    let _guard = db_lock().await;
+
+    let app = boot(url).await;
+    let state = app.state.clone();
+    assert_eq!(app.create_bank("shapes").await, StatusCode::CREATED);
+
+    app.upload(
+        "shapes",
+        "guide.md",
+        "# Руководство\n\nВступление.\n\n## Слой 1\n\nТекст первого слоя.\n\n## Слой 2\n\nТекст второго слоя.\n",
+    )
+    .await;
+    wait_ready(&state, "shapes", "guide.md", Duration::from_secs(20))
+        .await
+        .expect("документ готов");
+
+    let (status, body) = app.get_json("/v1/banks/shapes/outline/guide.md").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let json: serde_json::Value = serde_json::from_str(&body).expect("ответ — JSON");
+    assert_eq!(json["title"], "Руководство");
+    assert_eq!(json["status"], "ready");
+    let chunks = json["chunks"].as_array().expect("чанки");
+    assert!(!chunks.is_empty());
+    for c in chunks {
+        assert!(c["chunk_no"].is_i64(), "{c}");
+        assert!(c["section"].is_string(), "{c}");
+        assert!(c["preview"].is_string(), "{c}");
+    }
+
+    // Чужой ключ — 404, а не пустой ответ.
+    let (status, missing) = app.get_json("/v1/banks/shapes/outline/nope.md").await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{missing}");
+    assert!(missing.contains("document_not_found"), "{missing}");
+}
+
 /// Бюджет `max_tokens` обрезает ответ и говорит об этом.
 #[tokio::test]
 async fn token_budget_truncates_and_says_so() {

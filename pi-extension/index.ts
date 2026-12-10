@@ -114,7 +114,12 @@ async function call(cred: Required<Settings>, path: string, init: RequestInit, s
 
 /** Ключ документа в пути: слэши — часть ключа, каждый сегмент кодируем отдельно. */
 function docPath(bank: string, key: string): string {
-	return `/v1/banks/${encodeURIComponent(bank)}/documents/${key
+	return bankDocPath(bank, "documents", key);
+}
+
+/** Тот же путь, но с 중간ним сегментом: `/outline/`, чтобы не спорить с `{*key}` в роутере. */
+function bankDocPath(bank: string, section: string, key: string): string {
+	return `/v1/banks/${encodeURIComponent(bank)}/${section}/${key
 		.split("/")
 		.map(encodeURIComponent)
 		.join("/")}`;
@@ -122,6 +127,8 @@ function docPath(bank: string, key: string): string {
 
 type SearchItem = {
 	document_key: string;
+	status: string;
+	updated_at: string | null;
 	chunk_no: number;
 	heading_path: string;
 	markdown: string;
@@ -160,10 +167,13 @@ function first_heading(md: string): string {
  * обрыв за конец мысли. Аннотация «где читать целиком» живёт в description
  * инструмента, а не в каждом результате.
  */
-function fmtItems(items: SearchItem[]): string {
-	if (items.length === 0) return JSON.stringify({ items: [], found: 0 });
+function fmtItems(items: SearchItem[], docCount: number): string {
+	if (items.length === 0) return JSON.stringify({ found: 0, doc_count: 0, items: [] });
 	return JSON.stringify({
 		found: items.length,
+		// Три чанка одного файла — одно место, а не три источника; doc_count это
+		// и показывает, чтобы выдача не выглядела шире, чем она есть.
+		doc_count: docCount,
 		items: items.map((it, i) => {
 			const snippet = clip(it.markdown);
 			return {
@@ -171,6 +181,11 @@ function fmtItems(items: SearchItem[]): string {
 				doc: it.document_key,
 				chunk: it.chunk_no,
 				tokens: it.tokens,
+				// Когда факт записан: без этого «так и есть» не отличить от
+				// «так было полгода назад».
+				updated: it.updated_at,
+				// Документ может быть в переваривании, пока чанк виден.
+				status: it.status,
 				section: it.heading_path || first_heading(it.markdown),
 				snippet: snippet.text,
 				truncated: snippet.truncated,
@@ -208,6 +223,18 @@ export default function mnemoExtension(pi: ExtensionAPI) {
 			query: Type.String({ description: "Question or phrase, Russian or English" }),
 			bank: Type.Optional(Type.String({ description: "Bank other than this project's default" })),
 			limit: Type.Optional(Type.Number({ description: "How many chunks to return (default 5)" })),
+			path_prefix: Type.Optional(
+				Type.String({
+					description:
+						"Only documents whose key starts with this, e.g. \"adpg18/\" — keeps other projects in the same bank out",
+				}),
+			),
+			since: Type.Optional(
+				Type.String({
+					description:
+						"Only documents changed at or after this date (RFC3339 or YYYY-MM-DD) — what appeared since last session",
+				}),
+			),
 		}),
 		async execute(_id, params, signal, _onUpdate, ctx) {
 			const { cred, bank } = target(ctx, params.bank);
@@ -217,18 +244,72 @@ export default function mnemoExtension(pi: ExtensionAPI) {
 				{
 					method: "POST",
 					headers: { "content-type": "application/json" },
-					body: JSON.stringify({ query: params.query, limit: params.limit ?? 5 }),
+					body: JSON.stringify({
+						query: params.query,
+						limit: params.limit ?? 5,
+						...(params.path_prefix ? { path_prefix: params.path_prefix } : {}),
+						...(params.since ? { since: params.since } : {}),
+					}),
 				},
 				signal,
-			)) as { items: SearchItem[]; returned_tokens: number; truncated: boolean };
+			)) as { items: SearchItem[]; returned_tokens: number; truncated: boolean; doc_count: number };
 			return {
-				content: [{ type: "text", text: fmtItems(res.items) }],
+				content: [{ type: "text", text: fmtItems(res.items, res.doc_count) }],
 				details: {
 					bank,
 					returnedTokens: res.returned_tokens,
 					truncated: res.truncated,
 					items: res.items,
 				},
+			};
+		},
+	});
+
+
+	pi.registerTool({
+		name: "mnemo_outline",
+		label: "mnemo: outline",
+		description:
+			"List a document's sections with their chunk numbers, before pulling text. A search hit points " +
+			"at one chunk; this shows what else the document holds and where, so you can judge whether the " +
+			"section you need is here at all — and read one section instead of the whole 24k file. " +
+			"Call it after mnemo_search when the right document is found but the snippet is not the passage.",
+		promptSnippet: "Outline a document: sections with chunk numbers",
+		promptGuidelines: [
+			"Call mnemo_outline before mnemo_get on a long document: it costs a few lines and tells you which chunk holds the section you need.",
+		],
+		annotations: { readOnlyHint: true, idempotentHint: true },
+		parameters: Type.Object({
+			key: Type.String({ description: "Document key, as returned by search" }),
+			bank: Type.Optional(Type.String()),
+		}),
+		async execute(_id, params, signal, _onUpdate, ctx) {
+			const { cred, bank } = target(ctx, params.bank);
+			const doc = (await call(
+				cred,
+				bankDocPath(bank, "outline", params.key),
+				{ method: "GET" },
+				signal,
+			)) as { key: string; title: string; status: string; updated_at: string | null; chunks: { chunk_no: number; section: string; tokens: number; preview: string }[] };
+			return {
+				content: [
+					{
+						type: "text",
+						text: JSON.stringify({
+							doc: doc.key,
+							title: doc.title,
+							status: doc.status,
+							updated: doc.updated_at,
+							chunks: doc.chunks.map((c) => ({
+								chunk: c.chunk_no,
+								tokens: c.tokens,
+								section: c.section,
+								preview: c.preview,
+							})),
+						}),
+					},
+				],
+				details: { bank, key: doc.key, chunks: doc.chunks },
 			};
 		},
 	});

@@ -39,6 +39,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "0003_api_keys.sql",
         include_str!("../sql/migrations/0003_api_keys.sql"),
     ),
+    (
+        "0004_search_fn_filters.sql",
+        include_str!("../sql/migrations/0004_search_fn_filters.sql"),
+    ),
 ];
 
 /// Разбирает встроенные миграции и проверяет, что версии не дублируются.

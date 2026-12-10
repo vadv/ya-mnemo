@@ -187,8 +187,10 @@ fn count_fn(t: &tokenizers::Tokenizer) -> impl Fn(&str) -> usize + '_ {
 /// админский ключ, и только когда `--db` передан явно (§10: у сервиса нет
 /// ни bootstrap-токена, ни ключа по умолчанию).
 async fn admin_cmd(o: &Opts) -> anyhow::Result<()> {
+    // Явный --db важнее конфига: иначе «первый ключ» уходит в чужой сервис, а
+    // молча — ровно та ошибка, из-за которой ключей в базе не оказывается.
     let cred = cli::resolve(o.url.clone(), o.key.clone(), None);
-    if cred.base_url.is_some() {
+    if !o.db_explicit && cred.base_url.is_some() {
         return admin_via_api(&cred, o).await;
     }
     if !o.db_explicit {
@@ -586,7 +588,8 @@ async fn ingest_via_api(cred: &cli::Credentials, o: &Opts) -> anyhow::Result<()>
 
 async fn ingest(o: &Opts) -> anyhow::Result<()> {
     let cred = cli::resolve(o.url.clone(), o.key.clone(), o.bank.clone());
-    if cred.base_url.is_some() {
+    // --db передан явно — заливаем в базу, а не в сервис из конфига.
+    if !o.db_explicit && cred.base_url.is_some() {
         return ingest_via_api(&cred, o).await;
     }
     let corpus = o
@@ -924,7 +927,7 @@ async fn search_cmd(o: &Opts) -> anyhow::Result<()> {
     let limit = o.limit.unwrap_or(8).min(50) as i32;
 
     let cred = cli::resolve(o.url.clone(), o.key.clone(), o.bank.clone());
-    if cred.base_url.is_some() {
+    if !o.db_explicit && cred.base_url.is_some() {
         let (url, key) = cred.service()?;
         return search_via_api(url, key, cred.bank.as_deref(), o.color, &text, limit).await;
     }

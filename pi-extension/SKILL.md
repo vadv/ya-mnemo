@@ -12,8 +12,14 @@ ordinary key.
 ## Retrieving
 
 - Start with `mnemo_search`: hybrid dense + full-text, so a Russian query finds English text and
-  vice versa. The result is JSON — `found` plus `items[]` with `doc`, `chunk`, `tokens`, `section`,
-  `snippet` and `truncated`; a snippet is a passage, not the document.
+  vice versa. The result is JSON — `found`, `doc_count`, and `items[]` with `doc`, `chunk`, `tokens`,
+  `updated`, `status`, `section`, `snippet` and `truncated`; a snippet is a passage, not the document.
+- Narrow with `path_prefix` ("adpg18/") when the project inside the bank is already known, and with
+  `since` (a date) for what changed after the last session. `updated` on a hit says when the fact was
+  written — trust it over your recollection, and say so when it is old.
+- `mnemo_outline <key>` before `mnemo_get` on a long document: sections with their chunk numbers,
+  cheap enough to always ask first.
+
 - `mnemo_get <key>` when the snippet is the right passage but the answer needs what surrounds it.
   Long documents arrive in parts; the tail names the offset to continue from.
 - `mnemo_list` for coverage and recency. Every line is path, title, status and last change — enough
