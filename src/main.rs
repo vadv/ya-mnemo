@@ -29,6 +29,14 @@ fn migrations_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("sql/migrations")
 }
 
+/// jemalloc глобальным аллокатором: см. комментарий к зависимости в Cargo.toml.
+///
+/// Конфиг (`dirty_decay_ms`, `background_thread`, `metadata_thp`) задаётся не
+/// здесь, а на этапе сборки — `.cargo/config.toml`, ключ
+/// `JEMALLOC_SYS_WITH_MALLOC_CONF`: jemalloc-sys вшивает его компиляцией.
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     obs::init();

@@ -127,7 +127,7 @@ async fn ready(State(s): State<Arc<super::service::AppState>>) -> Response {
 
 async fn openapi() -> Json<serde_json::Value> {
     let mut doc = serde_json::to_value(ApiDoc::openapi()).expect("OpenAPI строится");
-    // Bearer-ключ объявляется здесь, а не в宏атрице: /health/* в спеку не
+    // Bearer-ключ объявляется здесь, а не в макросе: /health/* в спеку не
     // входят, поэтому под схему попадают все перечисленные пути (§10).
     doc["components"]["securitySchemes"] = serde_json::json!({
         "bearer_auth": {
@@ -393,6 +393,9 @@ struct DocumentSummary {
     bytes: i32,
     attempts: i32,
     last_error: Option<String>,
+    /// Когда документ впервые принят.
+    created_at: Option<String>,
+    /// Когда последний раз менялся: у нетронутого документа совпадает с `created_at`.
     updated_at: Option<String>,
 }
 
@@ -638,8 +641,31 @@ async fn admission_control(
 #[derive(serde::Deserialize)]
 struct ListQuery {
     status: Option<String>,
+    /// Начало периода изменения: RFC3339 или просто дата, `2026-01-31`.
+    since: Option<String>,
+    /// Конец периода включительно; `before` без `since` не имеет смысла.
+    before: Option<String>,
     #[serde(default = "default_limit")]
     limit: i64,
+}
+
+/// Время из query-параметра: RFC3339 или просто дата. Ошибку отдаём как 400
+/// с именем параметра, а не как 500 от PostgreSQL.
+fn parse_ts(v: &str, name: &str) -> Result<time::OffsetDateTime, ApiError> {
+    // Дата без времени — начало суток UTC: «с 1 февраля» это 1 февраля 00:00Z.
+    let full = if v.len() == 10 {
+        format!("{v}T00:00:00Z")
+    } else {
+        v.to_string()
+    };
+    time::OffsetDateTime::parse(&full, &time::format_description::well_known::Rfc3339)
+        .map(|t| t.to_offset(time::UtcOffset::UTC))
+        .map_err(|_| {
+            ApiError::BadRequest(
+                "invalid_time",
+                format!("{name} не дата: ждём RFC3339 или ГГГГ-ММ-ДД, получено {v}"),
+            )
+        })
 }
 
 fn default_limit() -> i64 {
@@ -662,38 +688,31 @@ async fn list_documents(
 
     let limit = q.limit.clamp(1, 1000);
     let client = &mut s.client().await?;
-    let rows = match q.status.as_deref() {
-        Some(st) => client
-            .query(
-                "select d.*, b.key as bank_key from documents d join banks b on b.id = d.bank_id
-                 where b.key = $1 and d.status = $2 order by d.id limit $3",
-                &[&bank, &st, &limit],
-            )
-            .await?,
-        None => client
-            .query(
-                "select d.*, b.key as bank_key from documents d join banks b on b.id = d.bank_id
-                 where b.key = $1 order by d.id limit $2",
-                &[&bank, &limit],
-            )
-            .await?,
+
+    // Период по `updated_at`: при первой загрузке оно равно `created_at`,
+    // поэтому один фильтр покрывает и «загруженные за период», и
+    // «изменённые за период». История ревизий не нужна: наложения
+    // обновлений не разбираем.
+    let (since, before) = match (&q.since, &q.before) {
+        (Some(s), Some(b)) => (Some(parse_ts(s, "since")?), Some(parse_ts(b, "before")?)),
+        (Some(s), None) => (Some(parse_ts(s, "since")?), None),
+        // «Всё, что изменено до даты» — тоже осмысленный запрос.
+        (None, Some(b)) => (None, Some(parse_ts(b, "before")?)),
+        (None, None) => (None, None),
     };
-    if rows.is_empty() {
-        // Пустой список неотличим от «банков нет» — проверяем отдельно.
-        let exists: bool = client
-            .query_one(
-                "select exists(select 1 from banks where key = $1)",
-                &[&bank],
-            )
-            .await?
-            .get(0);
-        if !exists {
-            return Err(ApiError::NotFound(
-                "bank_not_found",
-                format!("банк {bank} не найден"),
-            ));
-        }
-    }
+
+    let rows = client
+        .query(
+            "select d.*, b.key as bank_key from documents d join banks b on b.id = d.bank_id
+             where b.key = $1
+               and ($3::text is null or d.status = $3)
+               and ($4::timestamptz is null or d.updated_at >= $4)
+               and ($5::timestamptz is null or d.updated_at < $5)
+             -- последние изменения сверху: это и есть «последние документы»
+             order by d.updated_at desc, d.id desc limit $2",
+            &[&bank, &limit, &q.status, &since, &before],
+        )
+        .await?;
     Ok(Json(DocumentList {
         documents: rows.iter().map(document_summary).collect(),
     }))
@@ -709,6 +728,7 @@ fn document_summary(r: &Row) -> DocumentSummary {
         bytes: r.get("bytes"),
         attempts: r.get("attempts"),
         last_error: r.get("last_error"),
+        created_at: fmt_ts(r.get("created_at")),
         updated_at: fmt_ts(r.get("updated_at")),
     }
 }

@@ -15,12 +15,12 @@ use axum::http::StatusCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::testing::{boot_with, db_lock, test_database_url, wait_ready, Fake};
+use crate::testing::{boot_with, db_lock, test_database_url_strict, wait_ready, Fake};
 
 /// Тестовая база или тихий пропуск: `cargo test` не требует PostgreSQL.
 macro_rules! db {
     () => {
-        match test_database_url() {
+        match test_database_url_strict() {
             Some(u) => u,
             None => {
                 eprintln!("MNEMO_TEST_DATABASE_URL не задан — тест пропущен");
@@ -804,6 +804,109 @@ async fn full_key_is_never_persisted_or_echoed() {
         !body.contains(&key),
         "полный ключ просочился в ответ списка"
     );
+}
+
+/// Найденный поиском документ выкачивается целиком: агенту нужен весь текст,
+/// а не слайс (§10).
+#[tokio::test]
+async fn found_document_can_be_fetched_whole() {
+    let url = db!();
+    let _guard = db_lock().await;
+    let app = boot(url).await;
+    assert_eq!(app.create_bank("fetch").await, StatusCode::CREATED);
+
+    let md = "# Отпуск\n\nЗаявка подаётся за две недели.\n";
+    assert_eq!(
+        app.upload("fetch", "leave.md", md).await,
+        StatusCode::ACCEPTED
+    );
+    wait_ready(&app.state, "fetch", "leave.md", Duration::from_secs(20))
+        .await
+        .expect("документ не дошёл до ready");
+
+    // Поиск отдаёт document_key — по нему и тянем документ.
+    let (status, body) = app
+        .post_json("/v1/banks/fetch/search", r#"{"query":"заявка"}"#)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let found = serde_json::from_str::<serde_json::Value>(&body)
+        .unwrap()
+        .get("items")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first())
+        .expect("поиск ничего не нашёл")
+        .get("document_key")
+        .and_then(|v| v.as_str())
+        .expect("у результата нет document_key")
+        .to_string();
+    assert_eq!(found, "leave.md");
+
+    let (status, body) = app.get_json("/v1/banks/fetch/documents/leave.md").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let doc = serde_json::from_str::<serde_json::Value>(&body).unwrap();
+    assert_eq!(doc.get("markdown").and_then(|v| v.as_str()), Some(md));
+    assert_eq!(doc.get("status").and_then(|v| v.as_str()), Some("ready"));
+}
+
+/// Период по `updated_at`: какие документы загружены и изменены за период.
+#[tokio::test]
+async fn documents_listed_by_change_period() {
+    let url = db!();
+    let _guard = db_lock().await;
+    let app = boot(url).await;
+    assert_eq!(app.create_bank("period").await, StatusCode::CREATED);
+
+    assert_eq!(
+        app.upload("period", "now.md", "# Сейчас\n\nТекст.\n").await,
+        StatusCode::ACCEPTED
+    );
+    wait_ready(&app.state, "period", "now.md", Duration::from_secs(20))
+        .await
+        .expect("документ не дошёл до ready");
+
+    // С сегодняшнего дня — попадает; «до сегодняшнего» — нет.
+    let (status, body) = app
+        .get_json("/v1/banks/period/documents?since=1970-01-01")
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&body)
+            .unwrap()
+            .get("documents")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len()),
+        Some(1)
+    );
+
+    let (_, body) = app
+        .get_json("/v1/banks/period/documents?before=1970-01-02")
+        .await;
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&body)
+            .unwrap()
+            .get("documents")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len()),
+        Some(0)
+    );
+
+    // Мусорная дата — 400 с именем параметра, а не 500 от PostgreSQL.
+    let (status, body) = app.get_json("/v1/banks/period/documents?since=вчера").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("invalid_time"), "{body}");
+
+    // Повторная загрузка двигает updated_at: generation растёт.
+    assert_eq!(
+        app.upload("period", "now.md", "# Сейчас\n\nНовый текст.\n")
+            .await,
+        StatusCode::ACCEPTED
+    );
+    wait_ready(&app.state, "period", "now.md", Duration::from_secs(20))
+        .await
+        .expect("ревизия не дошла до ready");
+    let (_, body) = app.get_json("/v1/banks/period/documents/now.md").await;
+    let doc = serde_json::from_str::<serde_json::Value>(&body).unwrap();
+    assert_eq!(doc.get("generation").and_then(|v| v.as_i64()), Some(2));
 }
 
 // ── двойник ─────────────────────────────────────────────────────────────────

@@ -12,14 +12,16 @@
 
 use axum::http::StatusCode;
 
-use crate::testing::{boot_without_model, db_lock, sha256, test_database_url, wait_ready, Fake};
+use crate::testing::{
+    boot_without_model, db_lock, sha256, test_database_url_strict, wait_ready, Fake,
+};
 
 #[tokio::test]
 async fn upload_becomes_searchable_without_a_model() {
     // Та же тестовая база, что и у приёмочных: без лока их truncate'ы
     // пересекались бы с чужими тестами.
     let _guard = db_lock().await;
-    let Some(url) = test_database_url() else {
+    let Some(url) = test_database_url_strict() else {
         eprintln!("MNEMO_TEST_DATABASE_URL не задан — тест пропущен");
         return;
     };

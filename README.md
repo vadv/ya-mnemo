@@ -5,7 +5,7 @@
 
 Один Rust-бинарь: HTTP API, очередь обработки и поиск. Единственная
 инфраструктурная зависимость — PostgreSQL с pgvector. Модель BGE-M3 считается
-локально на CPU, в рантайме нет ни Docker, ни Python, ни внешних API.
+локально на CPU: в рантайме нет ни Docker, ни Python, ни внешних API.
 
 ## Чем это отличается от grep
 
@@ -17,19 +17,21 @@
 - **Точные термины тоже работают.** Имена параметров, метрики и коды находит
   полнотекстовый поиск (`HR_LEAVE_LEAD_TIME_DAYS`), который dense-поиск размывает.
 - **Изолированные банки знаний.** Каждый банк — отдельный контекст; поиск идёт
-  внутри одного банка.
+  внутри одного банка, ключом можно ограничить доступ к одному банку.
 
 ## Что нужно
 
 | | |
 |---|---|
-| Rust | stable |
-| PostgreSQL | с расширением **pgvector** |
-| Модель | BGE-M3 в `models/bge-m3/`, ~2.2 GB, CPU |
+| ОС и архитектура | Linux x86-64 или aarch64 (macOS — только для разработки) |
+| PostgreSQL | 16+, расширение **pgvector** |
+| Модель | BGE-M3, ~2.2 GB на диске, CPU без GPU |
+| Память | ~3 GB на процесс сервиса: веса плюс инференс; аллокатор — jemalloc |
+| Сборка | Rust stable — только на этапе установки, в рантайме не нужен |
 
 ```sh
-brew install postgresql@18 pgvector                     # macOS
-apt install postgresql-18 postgresql-18-pgvector        # Debian/Ubuntu
+apt install postgresql-16 postgresql-16-pgvector      # Debian/Ubuntu
+dnf install pgvector_pgvector16 postgresql-server     # RHEL-семейство
 ```
 
 Миграции при старте сами выполняют `create extension if not exists vector`,
@@ -40,43 +42,107 @@ apt install postgresql-18 postgresql-18-pgvector        # Debian/Ubuntu
 
 В официальном репозитории `BAAI/bge-m3` нет `model.safetensors` (только
 `pytorch_model.bin`), а Candle читает safetensors. Берём зеркало с теми же
-весами:
+весами и проверяем хэши:
 
 ```sh
-mkdir -p models/bge-m3/1_Pooling && cd models/bge-m3
+install -d /var/lib/mnemo/models/bge-m3/1_Pooling
+cd /var/lib/mnemo/models/bge-m3
 BASE=https://huggingface.co/Bylaw/BAAI-bge-m3/resolve/main
 curl -L -O $BASE/config.json -O $BASE/tokenizer.json -O $BASE/model.safetensors
 curl -L -o 1_Pooling/config.json $BASE/1_Pooling/config.json
+
+sha256sum model.safetensors tokenizer.json
+# 993b2248881724788dcab8c644a91dfd63584b6e5604ff2037cb5541e1e38e7e  model.safetensors
+# 21106b6d7dab2952c1d496fb21d5dc9db75c28ed361a05f5020bbba27810dd08  tokenizer.json
 ```
 
-## Запуск
+## Установка
+
+Готовый архив — из релизов репозитория (собираются по тэгу `v*`, Linux
+x86-64 и aarch64, Ubuntu 26.04):
 
 ```sh
-cargo build --release
-cp mnemo.toml.example mnemo.toml     # поправить database_url, model_dir, cpu_threads
-./target/release/mnemo serve --config mnemo.toml
+curl -LO https://github.com/vadv/ya-mnemo/releases/latest/download/mnemo-0.1.0-x86_64-unknown-linux-gnu.tar.gz
+sha256sum -c mnemo-0.1.0-x86_64-unknown-linux-gnu.tar.gz.sha256
+tar xzf mnemo-0.1.0-x86_64-unknown-linux-gnu.tar.gz
+cd mnemo-0.1.0-x86_64-unknown-linux-gnu
+
+install -m 0755 mnemo /usr/local/bin/mnemo
+install -D -m 0644 mnemo.toml.example /etc/mnemo/mnemo.toml
+install -D -m 0644 mnemo.service /etc/systemd/system/mnemo.service
+useradd --system --no-create-home --shell /usr/sbin/nologin mnemo
+install -d -o mnemo -g mnemo /var/lib/mnemo/models
 ```
 
-Обязательные параметры конфига:
+В архиве — бинарь, пример конфига, systemd-юнит и `sha256sum`. Своя сборка —
+`cargo build --release`, Rust нужен только на этом шаге.
+
+Конфиг — только пути и лимиты, секретов в нём нет:
 
 ```toml
 database_url = "postgres://mnemo@127.0.0.1:5432/mnemo"
-model_dir    = "models/bge-m3"
-cpu_threads  = 8          # по CPU quota процесса, а не по числу logical CPUs
+model_dir    = "/var/lib/mnemo/models/bge-m3"
+cpu_threads  = 8            # по CPU quota процесса, а не по числу logical CPUs
 ```
 
-`database_url` можно не писать в файл, а задать `MNEMO_DATABASE_URL`.
+`cpu_threads` в контейнере или cgroup-лимите берите из quota: Rayon заведёт
+столько потоков, сколько указано, и на 4 ядрах с quota 2 сервис отберёт CPU у
+соседей. `database_url` можно не писать в файл, а задать `MNEMO_DATABASE_URL`.
 
-Миграции применяются на старте. Сервис открывает порт только после самопроверки
-энкодера (размерность, конечность значений, L2-норма):
+Остальные параметры со значениями по умолчанию — в `mnemo.toml.example`.
+
+### systemd
+
+Юнит лежит в архиве релиза как `mnemo.service`; то же содержимое:
+
+```ini
+# /etc/systemd/system/mnemo.service
+[Unit]
+Description=mnemo — база знаний для AI-агентов
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+User=mnemo
+Group=mnemo
+ExecStart=/usr/local/bin/mnemo serve --config /etc/mnemo/mnemo.toml
+Environment=MNEMO_DATABASE_URL=postgres://mnemo@127.0.0.1:5432/mnemo
+Restart=on-failure
+RestartSec=5s
+# Остановка — graceful: readiness снимается, очередь остаётся в PostgreSQL.
+TimeoutStopSec=60
+KillSignal=SIGTERM
+# Процессу нужны только CPU и память; файловая система — на чтение.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/mnemo
+
+[Install]
+WantedBy=multi-user.target
+```
 
 ```sh
-curl -s localhost:8090/health/ready    # 200 — можно принимать трафик
-curl -s localhost:8090/v1/status       # модель, пул соединений, очереди
+systemctl enable --now mnemo
+systemctl status mnemo
+journalctl -u mnemo -f          # структурированный JSON-лог, один запрос — одна строка
 ```
 
-Остановка — `SIGTERM`: readiness снимается, а очередь хранится в PostgreSQL,
-поэтому следующий процесс продолжит с того же места.
+Миграции применяются на старте. Сервис открывает порт только после самопроверки
+энкодера (размерность, конечность значений, L2-норма), поэтому `Restart=on-failure`
+не зациклит процесс на битых весах:
+
+```sh
+curl -sf localhost:8090/health/ready && echo готов
+curl -s  localhost:8090/v1/status | jq    # модель, пул соединений, обе очереди
+```
+
+Очередь хранится в PostgreSQL, поэтому перезапуск и апгрейд бинаря не теряют
+ни одного документа. Бинарь новее базы — отказ на старте с внятным сообщением:
+старый сервис не тронет новую схему.
+
+Обратный прокси терминирует TLS сам: сервис слушает `127.0.0.1:8090` и не
+знает про HTTP наружу.
 
 ## Ключи
 
@@ -90,11 +156,11 @@ curl -s localhost:8090/v1/status       # модель, пул соединени
 | `admin` | создавать и удалять банки, выдавать и отзывать ключи, видеть все банки |
 | `bank` | только свой банк: документы, поиск, статистика |
 
-Первый админский ключ выдаётся командой: у сервиса нет ни ключа по умолчанию,
-ни bootstrap-переменной в окружении.
+Первый админский ключ выдаётся командой на машине с доступом к базе: у сервиса
+нет ни ключа по умолчанию, ни bootstrap-переменной в окружении.
 
 ```sh
-cargo run --release -- admin create-key --scope admin --label 'первый админ'
+mnemo admin create-key --scope admin --label 'первый админ'
 # mnemo_8f14c2e0a7b9d3...   полный ключ: показан один раз, в базе только sha256
 # key_id 3f1c...  scope admin  bank -  label первый админ
 ```
@@ -117,9 +183,9 @@ curl -s -X POST localhost:8090/v1/admin/keys -H "$ADMIN" -H 'content-type: appli
   -d '{"scope":"bank","bank":"demo","label":"агент поддержки"}'
 
 # то же из CLI
-cargo run --release -- admin create-key --scope bank --bank demo --label 'агент поддержки'
-cargo run --release -- admin list-keys
-cargo run --release -- admin revoke-key 33cb848c-9e4b-4dd2-bb21-7de7bd9496fc
+mnemo admin create-key --scope bank --bank demo --label 'агент поддержки'
+mnemo admin list-keys
+mnemo admin revoke-key 33cb848c-9e4b-4dd2-bb21-7de7bd9496fc
 ```
 
 Ключ работает, пока не отозван: `revoke-key` ставит `revoked_at`, и следующий
@@ -140,6 +206,7 @@ curl -s localhost:8090/v1/admin/keys -H "$BANK"
 
 Банк создаёт только админ: загрузка в несуществующий банк — `404`,
 автосоздания нет.
+
 ## Первый документ
 
 ```sh
@@ -176,25 +243,58 @@ curl -s -X POST localhost:8090/v1/banks/demo/search -H "$H" \
 {"bank":"demo","query":"за сколько дней надо подавать заявку на отпуск",
  "returned_tokens":99,"truncated":false,
  "items":[{"chunk_id":1,"document_key":"hr/leave.md","generation":1,
-           "chunk_no":1,"heading_path":"Отпуск и командировки",
-           "markdown":"...","tokens":99}]}
+           "chunk_no":1,"heading_path":"",
+           "markdown":"# Отпуск и командировки\n\nЗаявка на отпуск...","tokens":99}]}
 ```
 
-| Параметр | По умолчанию | Предел |
-|---|---|---|
-| `query` | — | 16 KiB и 256 токенов |
-| `limit` | 8 | 50 |
-| `max_tokens` | 5000 | 20000 |
+`returned_tokens` — сколько токенов результата ушло в контекст, `truncated` —
+обрезали ли по бюджету. `heading_path` — breadcrumb заголовков: пустой у
+чанка, который начинается с `h1`, потому что этот заголовок уже в теле чанка
+и дублировать его в breadcrumb значит раздувать term frequency в FTS.
 
-`max_tokens` ограничивает суммарный размер ответа: фрагменты добавляются по
-порядку релевантности, пока влезают. `truncated: true` — часть найденного не
-попала в ответ.
+Запрос может быть на любом языке, а корпус — на другом: BGE-M3 считает
+cross-lingual векторы, поэтому «отпуск» находит абзац про leave requests.
+
+### Весь найденный документ
+
+В результате поиска — слайс и `document_key`. Целиком документ берётся той же
+ручкой, что и его статус:
+
+```sh
+curl -s localhost:8090/v1/banks/demo/documents/hr%2Fleave.md -H "$H" | jq -r .markdown
+```
+
+В ответе — `markdown` целиком, `status`, `generation`, `active_generation`,
+число чанков и токенов, `last_error` для упавших. `markdown` — последняя
+загруженная ревизия: пока новая обрабатывается, поиск может показывать
+предыдущую, и это видно по `generation` против `active_generation`.
+
+### Что изменилось за период
+
+Список документов отдаётся последними изменениями сверху и умеет срез по
+времени: у первой версии `created_at` совпадает с `updated_at`, поэтому один
+фильтр покрывает и «загруженные за период», и «изменённые за период».
+
+```sh
+# всё, что менялось в декабре
+curl -s 'localhost:8090/v1/banks/demo/documents?since=2026-12-01&before=2027-01-01' -H "$H"
+```
+
+```json
+{"documents":[{"bank":"demo","key":"hr/leave.md","status":"ready","generation":1,
+               "active_generation":1,"bytes":542,"attempts":1,"last_error":null,
+               "created_at":"2026-12-10T12:11:07Z","updated_at":"2026-12-10T12:11:09Z"}]}
+```
+
+Дата принимается и как `ГГГГ-ММ-ДД` (полночь UTC), и как RFC3339. История
+ревизий не хранится: наложения обновлений не разбираются, нужен только факт
+изменения в период.
 
 ### Поиск из CLI
 
 ```sh
 export MNEMO_DATABASE_URL="postgres://mnemo@127.0.0.1:5432/mnemo"
-./target/release/mnemo search "как согласуется отпуск" --bank demo --limit 5
+mnemo search "как согласуется отпуск" --bank demo --limit 5
 ```
 
 CLI использует ту же функцию поиска, что и HTTP, и грузит модель на каждый
@@ -203,24 +303,25 @@ CLI использует ту же функцию поиска, что и HTTP, 
 ## Загрузка корпуса
 
 ```sh
-./target/release/mnemo ingest --corpus ./corpus --db "$MNEMO_DATABASE_URL"
+mnemo ingest --corpus /srv/corpus --db "$MNEMO_DATABASE_URL"
 ```
 
 Банк по умолчанию — первый компонент пути (`corpus/<банк>/…`), файлы в корне
 корпуса попадают в банк `_root`. Опции: `--bank X` (принудительный банк),
 `--limit N` (сколько файлов), `--min 400 --max 800` (границы чанков в токенах).
+Банки должны быть созданы заранее админским ключом.
 
 ## Эндпоинты
 
 | Метод и путь | Что делает |
 |---|---|
-| `GET /health/live`, `GET /health/ready` | liveness и readiness |
+| `GET /health/live`, `GET /health/ready` | liveness и readiness, без ключа |
+| `GET /openapi.json` | OpenAPI 3.1, без ключа |
 | `GET /v1/status` | модель, пул соединений, обе очереди |
-| `GET /openapi.json` | OpenAPI 3.1 |
-| `GET/POST /v1/banks`, `DELETE /v1/banks/{bank}` | банки |
+| `GET/POST /v1/banks`, `DELETE /v1/banks/{bank}` | банки, только админ |
 | `GET /v1/banks/{bank}/stats` | документы по статусам, токены, `oldest_pending_at` |
-| `GET /v1/banks/{bank}/documents` | список документов |
-| `GET/PUT/DELETE /v1/banks/{bank}/documents/{key}` | статус / загрузить / удалить |
+| `GET /v1/banks/{bank}/documents` | список документов, последние изменения сверху, `?since=&before=&status=&limit=` |
+| `GET/PUT/DELETE /v1/banks/{bank}/documents/{key}` | статус и текст / загрузить / удалить |
 | `POST /v1/banks/{bank}/search` | гибридный поиск |
 | `GET/POST /v1/admin/keys`, `DELETE /v1/admin/keys/{id}` | выдача и отзыв ключей |
 
@@ -238,21 +339,43 @@ CLI использует ту же функцию поиска, что и HTTP, 
 админская операция под банковским ключом, `404` — нет банка или документа,
 `503` с `retryable: true` — перегрузка (ingest, inference, пул соединений).
 
+## Что смотреть в эксплуатации
+
+`GET /v1/status` — единственная ручка, которую стоит завести на мониторинг:
+
+- `postgres_queue.pending` и `oldest_pending_at` — растёт очередь: инференс
+  не успевает, поднимайте `cpu_threads` или режьте корпус крупнее;
+- `postgres_queue.failed` — документы, исчерпавшие попытки; причина в
+  `last_error` документа;
+- `inference_queue.depth` — глубина очереди encode; держится ненулевой
+  постоянно, значит инференс — узкое место;
+- `db_pool.in_use` против `db_pool.max` — пул у лимита.
+
+Процесс использует jemalloc: `dirty_decay_ms`/`muzzy_decay_ms` по 30 с и
+фоновый тред возврата страниц, поэтому освобождённые веса и буферы уходят ОС,
+а не оседают в куче. Конфиг вшит компиляцией (`.cargo/config.toml`), в
+рантайме не задаётся.
+
 ## Тесты
 
+Всё, что гоняется локально, гоняется и в CI — теми же целями `make`:
+
 ```sh
-cargo test
+make help          # список целей
+make check         # lint + юнит-тесты + приёмочные на контейнерном PostgreSQL
 ```
 
 Юнит-тесты не требуют ни PostgreSQL, ни весов: inference подменяется
-детерминированным двойником. Приёмочные тесты работают против реального
-PostgreSQL и проверяют конкурентный claim, протухший lease, видимость по
-`active_generation`, изоляцию банков и границы:
+детерминированным двойником.
 
 ```sh
-docker compose -f compose.test.yaml up -d --wait
-MNEMO_TEST_DATABASE_URL=postgres://mnemo:mnemo@127.0.0.1:55432/mnemo_test cargo test
-docker compose -f compose.test.yaml down -v
+make test          # юнит-тесты, секунды
+make db-up         # тестовый PostgreSQL в контейнере (порт 55432)
+make test-db       # приёмочные: конкурентный claim, протухший lease, видимость
+                   # по active_generation, изоляция банков, auth, границы
+make db-fresh      # пересоздать тестовую базу
 ```
 
-Без `MNEMO_TEST_DATABASE_URL` приёмочные тесты пропускаются.
+Без `MNEMO_TEST_DATABASE_URL` приёмочные тесты пропускаются, а в CI выставлен
+`MNEMO_REQUIRE_TEST_DB=1`: пропуск без базы там — падение, а не зелёный прогон,
+который ничего не проверил.

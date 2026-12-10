@@ -1,0 +1,15 @@
+[env]
+# Конфиг jemalloc вшивается компиляцией: jemalloc-sys читает эту переменную в
+# своём build script, а в рантайме её уже не задать.
+#
+#   dirty_decay_ms:30000  — 30 с на возврат грязных страниц ОС (по умолчанию
+#                           10 с): инференс аллоцирует пачками, слишком ранний
+#                           возврат даёт minor page faults на следующем же шаге;
+#   muzzy_decay_ms:30000  — то же для muzzy-страниц (MADV_FREE на Linux);
+#   background_thread:true — тред, который возвращает страницы сам, а не по
+#                            аллокации. Включается только если crate собран с
+#                            фичей `background_threads_runtime_support` (она в
+#                            Cargo.toml): без неё sys вшивает
+#                            `background_thread:false` и опция игнорируется;
+#   metadata_thp:auto     — hugepage под метаданные; осмысленно на Linux.
+JEMALLOC_SYS_WITH_MALLOC_CONF = "dirty_decay_ms:30000,muzzy_decay_ms:30000,background_thread:true,metadata_thp:auto"

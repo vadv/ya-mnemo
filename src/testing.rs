@@ -359,6 +359,21 @@ pub fn test_database_url() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// Тот же URL, но при `MNEMO_REQUIRE_TEST_DB=1` отсутствие — падение.
+///
+/// Тихий пропуск удобен локально и опасен в CI: зелёный прогон с
+/// невыполненными приёмочными тестами хуже красного.
+pub fn test_database_url_strict() -> Option<String> {
+    match test_database_url() {
+        Some(url) => Some(url),
+        None if std::env::var("MNEMO_REQUIRE_TEST_DB").is_ok() => panic!(
+            "MNEMO_REQUIRE_TEST_DB=1, но MNEMO_TEST_DATABASE_URL не задан: \
+             приёмочные тесты не выполнились"
+        ),
+        None => None,
+    }
+}
+
 /// Ждёт, пока документ дойдёт до `ready`; `Err` — по таймауту.
 pub async fn wait_ready(
     state: &crate::service::AppState,

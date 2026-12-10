@@ -1,0 +1,80 @@
+name: release
+
+# Артефакты по релизному тэгу: `git tag v0.1.0 && git push origin v0.1.0`.
+# Тесты здесь не повторяются — их гоняет ci.yml на push; тэг ставят на
+# проверенный коммит.
+on:
+  push:
+    tags: ['v*']
+
+env:
+  CARGO_TERM_COLOR: always
+
+permissions:
+  contents: write    # gh release create
+
+jobs:
+  build:
+    # Пин на 26.04, а не ubuntu-latest: миграция latest на новую ОС идёт
+    # волной и может сломать сборку в самый неудобный момент.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-26.04
+            target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-26.04-arm
+            target: aarch64-unknown-linux-gnu
+    runs-on: ${{ matrix.runner }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: build
+        # --locked: Cargo.lock в репозитории, сборка воспроизводима.
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: pack
+        run: |
+          set -eu
+          target="${{ matrix.target }}"
+          ver="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+          out="dist/mnemo-$ver-$target"
+          mkdir -p "$out"
+          cp "target/$target/release/mnemo" "$out/mnemo"
+          strip "$out/mnemo" || true          # на кросс-таргетах strip из профиля может не сработать
+          cp mnemo.toml.example packaging/mnemo.service README.md "$out/"
+          tar -C dist -czf "$out.tar.gz" "$(basename "$out")"
+          ( cd dist && sha256sum "$(basename "$out").tar.gz" > "$(basename "$out").sha256" )
+          ls -lh dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mnemo-${{ matrix.target }}
+          path: dist/*
+
+  publish:
+    needs: build
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: mnemo-*
+          merge-multiple: true
+          path: dist
+
+      - name: release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --title "$GITHUB_REF_NAME" \
+            --generate-notes
+          gh release view "$GITHUB_REF_NAME"

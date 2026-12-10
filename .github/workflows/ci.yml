@@ -6,29 +6,19 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  # Тот же контейнер, что и локально: см. compose.test.yaml.
+  # Тот же контейнер, что и локально: см. compose.test.yaml и `make db-reset`.
   MNEMO_TEST_DATABASE_URL: postgres://mnemo:mnemo@127.0.0.1:55432/mnemo_test
+  # Приёмочные тесты обязаны выполниться: тихий пропуск без базы — это
+  # зелёный прогон, который ничего не проверил.
+  MNEMO_REQUIRE_TEST_DB: "1"
+  # Инкрементальная компиляция экономит больше, чем стоит в кэше.
+  CARGO_INCREMENTAL: "1"
 
 jobs:
   test:
-    runs-on: ubuntu-latest
-    services:
-      pg:
-        image: pgvector/pgvector:pg18
-        env:
-          POSTGRES_USER: mnemo
-          POSTGRES_PASSWORD: mnemo
-          POSTGRES_DB: mnemo_test
-        ports:
-          - 55432:5432
-        # Готовность ждём сами: service-контейнер стартует быстрее, чем
-        # PostgreSQL принимает соединения.
-        options: >-
-          --health-cmd "pg_isready -U mnemo -d mnemo_test"
-          --health-interval 2s
-          --health-timeout 3s
-          --health-retries 20
-
+    # Пин на 26.04, а не ubuntu-latest: та же ОС, что и в релизной сборке,
+    # и никаких волновых миграций latest в самый неудачный момент.
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v4
 
@@ -37,14 +27,19 @@ jobs:
           components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          # Ключ по файлам сборки: смена зависимостей не должна переиспользовать
+          # чужой target.
+          shared-key: v1
 
       - name: fmt
         run: cargo fmt --check
 
-      - name: clippy
-        run: cargo clippy --all-targets -- -D warnings
+      # Все проверки — теми же целями, что и локально (`make help`).
+      # Тестовый PostgreSQL поднимается тем же compose, что и локально:
+      # один и тот же путь для «у меня» и для CI.
+      - name: check
+        run: make check
 
       # Юнит-тесты не требуют ни модели, ни сети: веса BGE-M3 в CI не качаются.
       # Inference подменяется детерминированным двойником (src/testing.rs).
-      - name: test
-        run: cargo test
