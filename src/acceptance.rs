@@ -872,6 +872,11 @@ async fn documents_listed_by_change_period() {
         Some(1)
     );
 
+    // Название доходит до клиента: по нему модель решает, что читать, не выкачивая документ.
+    let doc = &serde_json::from_str::<serde_json::Value>(&body).unwrap()["documents"][0];
+    assert_eq!(doc["key"], "now.md");
+    assert_eq!(doc["title"], "Сейчас");
+
     let (_, body) = app
         .get_json("/v1/banks/period/documents?before=1970-01-02")
         .await;

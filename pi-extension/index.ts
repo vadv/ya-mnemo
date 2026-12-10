@@ -6,65 +6,91 @@
  * сервиса. Строки, которые читает модель, — на английском; комментарии —
  * по-русски, потому что читают их разработчики.
  *
- * Настройка — см. README.md рядом с этим файлом.
+ * Банк — у директории, а не у машины: проект задаёт его в `.pi/mnemo.json`,
+ * адрес и ключ по умолчанию лежат в `~/.config/mnemo/credentials.json`.
+ * Настройка подробнее — в README.md рядом.
  */
 
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
-type Credentials = { baseUrl?: string; apiKey?: string; bank?: string };
+type Settings = { baseUrl?: string; apiKey?: string; bank?: string };
 
-const CONFIG_PATH = join(homedir(), ".config", "mnemo", "credentials.json");
+const GLOBAL_PATH = join(homedir(), ".config", "mnemo", "credentials.json");
+const PROJECT_FILE = join(".pi", "mnemo.json");
+
+/** Ближайший каталог с `.git`; если его нет — сама рабочая директория. */
+function projectRoot(cwd: string): string {
+	let dir = cwd;
+	for (let i = 0; i < 16; i++) {
+		if (existsSync(join(dir, ".git"))) return dir;
+		const parent = dirname(dir);
+		if (parent === dir) return cwd;
+		dir = parent;
+	}
+	return cwd;
+}
+
+function readJson(path: string): Settings {
+	try {
+		return JSON.parse(readFileSync(path, "utf8")) as Settings;
+	} catch (err) {
+		// Нет файла — не ошибка: часть полей может приходить из другого источника.
+		if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+		return {};
+	}
+}
+
+/** Ошибку показываем моделью текстом, а не стектрейсом. */
+class MnemoError extends Error {}
 
 /**
- * Адрес и ключ: сначала переменные окружения, потом файл.
+ * Адрес, ключ и банк.
  *
- * Env — для разового запуска против другого сервиса; файл — чтобы ключ не
- * лежал в shell-rc и не уезжал в историю команд. Файл с правами 0600: ключ
- * даёт доступ ко всему банку.
+ * Приоритет по каждому полю отдельно: переменные окружения → файл проекта →
+ * глобальный файл. Проектный файл нужен потому, что банк у каждого проекта
+ * свой: одна машина держит много банков, и «один на всех» заставил бы агента
+ * писать в чужой контекст.
  *
- * Читаются при первом обращении, а не при загрузке расширения: без настройки
- * pi должен запускаться нормально, а не падать на старте сессии.
+ * Читается на каждый вызов, а не при загрузке расширения: сессия может
+ * сменить рабочую директорию, а без настройки pi должен запускаться
+ * нормально, а не падать на старте.
  */
-function readCredentials(): Required<Credentials> {
-	let fromFile: Credentials = {};
-	try {
-		fromFile = JSON.parse(readFileSync(CONFIG_PATH, "utf8")) as Credentials;
-	} catch (err) {
-		// Нет файла — не ошибка, если всё задано через env.
-		if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
-	}
-	const fromEnv: Credentials = {
+function settings(ctx: ExtensionContext): Required<Settings> {
+	const project = readJson(join(projectRoot(ctx.cwd), PROJECT_FILE));
+	const global = readJson(GLOBAL_PATH);
+	const fromEnv: Settings = {
 		baseUrl: process.env.MNEMO_BASE_URL,
 		apiKey: process.env.MNEMO_API_KEY,
 		bank: process.env.MNEMO_BANK,
 	};
-	const merged: Credentials = { ...fromFile };
-	for (const [k, v] of Object.entries(fromEnv)) if (v !== undefined) merged[k] = v;
 
-	if (!merged.baseUrl || !merged.apiKey) {
-		throw new Error(
-			`mnemo: no address or key configured. Expected ${CONFIG_PATH} like ` +
-				`{"baseUrl":"http://host:8090","apiKey":"mnemo_…","bank":"…"} ` +
-				`or the MNEMO_BASE_URL and MNEMO_API_KEY environment variables.`,
+	const pick = (field: keyof Settings): string | undefined =>
+		fromEnv[field] ?? project[field] ?? global[field];
+
+	const baseUrl = pick("baseUrl");
+	const apiKey = pick("apiKey");
+	const bank = pick("bank");
+	if (!baseUrl || !apiKey) {
+		throw new MnemoError(
+			`mnemo: no service address or key. Expected {"baseUrl":"http://host:8090","apiKey":"mnemo_…"} ` +
+				`in ${GLOBAL_PATH} (or the project's ${PROJECT_FILE}), or the MNEMO_BASE_URL/MNEMO_API_KEY ` +
+				`environment variables.`,
 		);
 	}
-	return { baseUrl: merged.baseUrl, apiKey: merged.apiKey, bank: merged.bank };
+	if (!bank) {
+		throw new MnemoError(
+			`mnemo: no bank for this directory. Put {"bank":"…"} into ` +
+				`${join(projectRoot(ctx.cwd), PROJECT_FILE)} — the bank belongs to the project, not the machine.`,
+		);
+	}
+	return { baseUrl, apiKey, bank };
 }
 
-let cached: Required<Credentials> | undefined;
-function credentials(): Required<Credentials> {
-	return (cached ??= readCredentials());
-}
-
-/** Ошибку сервиса показываем моделью текстом, а не стектрейсом. */
-class MnemoError extends Error {}
-
-async function call(path: string, init: RequestInit, signal?: AbortSignal): Promise<unknown> {
-	const cred = credentials();
+async function call(cred: Required<Settings>, path: string, init: RequestInit, signal?: AbortSignal): Promise<unknown> {
 	const url = `${cred.baseUrl.replace(/\/$/, "")}${path}`;
 	let res: Response;
 	try {
@@ -103,38 +129,64 @@ type SearchItem = {
 	tokens: number;
 };
 
+/** Сколько символов чанка показывать в поиске. Полный текст — mnemo_get. */
+const SNIPPET_CHARS = 600;
+
+/** Столько символов документа за один вызов: больше одного вызова в контекст не влезает. */
+const GET_CAP_CHARS = 24_000;
+
+/** Сниппет: чанк целиком в контекст не тащим, но и обрыв на полуслове не годится. */
+function clip(md: string): string {
+	if (md.length <= SNIPPET_CHARS) return md.trim();
+	const cut = md.lastIndexOf(" ", SNIPPET_CHARS);
+	return `${md.slice(0, cut > 0 ? cut : SNIPPET_CHARS).trim()}…`;
+}
+
 function fmtItems(items: SearchItem[]): string {
 	if (items.length === 0) return "nothing found";
-	return items
+	const body = items
 		.map((it, i) => {
 			const where = it.heading_path ? ` › ${it.heading_path}` : "";
-			return `[${i + 1}] ${it.document_key}${where} (chunk ${it.chunk_no}, ${it.tokens} tokens)\n${it.markdown.trim()}`;
+			return `[${i + 1}] ${it.document_key}${where} (chunk ${it.chunk_no})\n${clip(it.markdown)}`;
 		})
 		.join("\n\n");
+	return `${body}\n\nFull text of any hit: mnemo_get with its document_key.`;
 }
 
 export default function mnemoExtension(pi: ExtensionAPI) {
-	const bankOf = (given?: string) => given ?? credentials().bank;
+	// Банк инструмента перекрывает проектный; без него — ошибка с указанием файла.
+	const target = (ctx: ExtensionContext, given?: string) => {
+		const cred = settings(ctx);
+		return { cred, bank: given ?? cred.bank };
+	};
 
 	pi.registerTool({
 		name: "mnemo_search",
 		label: "mnemo: search",
 		description:
-			"Hybrid search over the knowledge base: BGE-M3 dense vectors plus full-text search, merged with RRF. " +
-			"Accepts Russian and English questions alike. Returns the matched chunks in full.",
+			"Hybrid search over this project's knowledge base — BGE-M3 dense vectors plus full-text search, " +
+			"merged with RRF, so a Russian question finds English text and vice versa. " +
+			"Returns ranked hits with their document key, heading path and a snippet — the full text is " +
+			"mnemo_get's job. " +
+			"Call this at the start of a non-trivial task: the bank holds what the repository does not — " +
+			"design notes, past decisions, corrections, vendor specifics. " +
+			"If nothing comes back, retry once with the domain vocabulary the documents would use rather " +
+			"than concluding the knowledge is absent.",
 		promptSnippet: "Search the project knowledge base (Russian or English query)",
 		promptGuidelines: [
-			"Use mnemo_search when the user asks about project knowledge, internal docs, decisions or past work that may live in the knowledge base.",
+			"Use mnemo_search before answering questions about project history, decisions, vendor behaviour or past fixes — the knowledge base holds what the repository does not.",
 		],
 		annotations: { readOnlyHint: true, idempotentHint: true },
 		parameters: Type.Object({
 			query: Type.String({ description: "Question or phrase, Russian or English" }),
-			bank: Type.Optional(Type.String({ description: "Knowledge bank; defaults to the configured one" })),
+			bank: Type.Optional(Type.String({ description: "Bank other than this project's default" })),
 			limit: Type.Optional(Type.Number({ description: "How many chunks to return (default 5)" })),
 		}),
-		async execute(_id, params, signal) {
+		async execute(_id, params, signal, _onUpdate, ctx) {
+			const { cred, bank } = target(ctx, params.bank);
 			const res = (await call(
-				`/v1/banks/${encodeURIComponent(bankOf(params.bank))}/search`,
+				cred,
+				`/v1/banks/${encodeURIComponent(bank)}/search`,
 				{
 					method: "POST",
 					headers: { "content-type": "application/json" },
@@ -145,7 +197,7 @@ export default function mnemoExtension(pi: ExtensionAPI) {
 			return {
 				content: [{ type: "text", text: fmtItems(res.items) }],
 				details: {
-					bank: bankOf(params.bank),
+					bank,
 					returnedTokens: res.returned_tokens,
 					truncated: res.truncated,
 					items: res.items,
@@ -158,17 +210,29 @@ export default function mnemoExtension(pi: ExtensionAPI) {
 		name: "mnemo_get",
 		label: "mnemo: document",
 		description:
-			"Fetch a whole document by key — the markdown of its latest uploaded revision. " +
-			"Pairs with mnemo_search: the document_key of a hit is the document key.",
+			"Fetch one document whole, by key. A search hit is a chunk, not the document: call this when " +
+			"that chunk is the right passage but you need what surrounds it — the full procedure, the whole " +
+			"table, the section it sits in. The key is document_key from mnemo_search. " +
+			"Returns the markdown of the latest uploaded revision; if a newer revision is still being indexed, " +
+			"the result says so. Documents longer than about 24k characters arrive in parts, and the tail " +
+			"of each part names the offset to continue from.",
 		promptSnippet: "Fetch a document found by search, whole",
+		promptGuidelines: [
+			"Use mnemo_get after mnemo_search when a chunk looks right but the answer needs the surrounding document.",
+		],
 		annotations: { readOnlyHint: true, idempotentHint: true },
 		parameters: Type.Object({
 			key: Type.String({ description: "Document key, as returned by search" }),
+			from: Type.Optional(
+				Type.Number({ description: "Character offset, to continue a document the service truncated" }),
+			),
 			bank: Type.Optional(Type.String()),
 		}),
-		async execute(_id, params, signal) {
-			const doc = (await call(docPath(bankOf(params.bank), params.key), { method: "GET" }, signal)) as {
+		async execute(_id, params, signal, _onUpdate, ctx) {
+			const { cred, bank } = target(ctx, params.bank);
+			const doc = (await call(cred, docPath(bank, params.key), { method: "GET" }, signal)) as {
 				key: string;
+				title: string;
 				markdown: string;
 				generation: number;
 				active_generation: number;
@@ -177,10 +241,21 @@ export default function mnemoExtension(pi: ExtensionAPI) {
 			const stale =
 				doc.generation === doc.active_generation
 					? ""
-					: `\n[revision ${doc.generation} is not indexed yet; the index holds ${doc.active_generation}]\n`;
+					: `[revision ${doc.generation} is not indexed yet; the index holds ${doc.active_generation}]\n`;
+			const from = params.from ?? 0;
+			const part = doc.markdown.slice(from, from + GET_CAP_CHARS);
+			const rest = doc.markdown.length - from - part.length;
+			const tail =
+				rest > 0 ? `\n[showed ${part.length} of ${doc.markdown.length} characters; continue with from=${from + part.length}]` : "";
 			return {
-				content: [{ type: "text", text: stale + doc.markdown }],
-				details: { key: doc.key, generation: doc.generation, activeGeneration: doc.active_generation },
+				content: [{ type: "text", text: stale + part + tail }],
+				details: {
+					key: doc.key,
+					title: doc.title,
+					generation: doc.generation,
+					activeGeneration: doc.active_generation,
+					characters: doc.markdown.length,
+				},
 			};
 		},
 	});
@@ -189,9 +264,16 @@ export default function mnemoExtension(pi: ExtensionAPI) {
 		name: "mnemo_list",
 		label: "mnemo: list documents",
 		description:
-			"List a bank's documents, newest change first. With since/before — a change window " +
-			'("what was uploaded or modified since …"); with status — only documents in that state.',
+			"List the documents of a bank, newest change first. With since/before it answers \"what was " +
+			"uploaded or modified in this window\" — a handover, a status report, or a check whether someone " +
+			"already wrote this down. With status=failed it lists documents the worker could not process, " +
+			"error included. Every line is path, title, status and last change — enough to decide what to " +
+			"read in full without opening it. This is metadata, not content: for what the documents say, " +
+			"use mnemo_search.",
 		promptSnippet: "List a bank's documents, including changes over a period",
+		promptGuidelines: [
+			"Use mnemo_list when the question is about coverage or recency — what exists, what changed recently, what failed to process — not about content.",
+		],
 		annotations: { readOnlyHint: true, idempotentHint: true },
 		parameters: Type.Object({
 			bank: Type.Optional(Type.String()),
@@ -200,21 +282,24 @@ export default function mnemoExtension(pi: ExtensionAPI) {
 			status: Type.Optional(
 				Type.String({ description: "pending | processing | ready | failed; all by default" }),
 			),
-			limit: Type.Optional(Type.Number({ description: "How many documents to return (default 50)" })),
+			limit: Type.Optional(Type.Number({ description: "How many documents to return (default 20)" })),
 		}),
-		async execute(_id, params, signal) {
+		async execute(_id, params, signal, _onUpdate, ctx) {
+			const { cred, bank } = target(ctx, params.bank);
 			const q = new URLSearchParams();
 			if (params.since) q.set("since", params.since);
 			if (params.before) q.set("before", params.before);
 			if (params.status) q.set("status", params.status);
-			q.set("limit", String(params.limit ?? 50));
+			q.set("limit", String(params.limit ?? 20));
 			const res = (await call(
-				`/v1/banks/${encodeURIComponent(bankOf(params.bank))}/documents?${q}`,
+				cred,
+				`/v1/banks/${encodeURIComponent(bank)}/documents?${q}`,
 				{ method: "GET" },
 				signal,
 			)) as {
 				documents: {
 					key: string;
+					title: string;
 					status: string;
 					generation: number;
 					active_generation: number;
@@ -224,14 +309,15 @@ export default function mnemoExtension(pi: ExtensionAPI) {
 					last_error: string | null;
 				}[];
 			};
+			// Одна строка на документ: путь нужен для следующего вызова, название — чтобы решить, какой читать.
 			const rows = res.documents.map(
 				(d) =>
-					`${d.key}\t${d.status}\t${d.updated_at}\t${d.bytes} B` +
-					(d.last_error ? `\terror: ${d.last_error}` : ""),
+					`${d.key}${d.title ? ` — ${d.title}` : ""} [${d.status}, ${d.updated_at}]` +
+					(d.last_error ? ` error: ${d.last_error}` : ""),
 			);
 			return {
 				content: [{ type: "text", text: rows.length ? rows.join("\n") : "nothing changed in this window" }],
-				details: { bank: bankOf(params.bank), count: res.documents.length, documents: res.documents },
+				details: { bank, count: res.documents.length, documents: res.documents },
 			};
 		},
 	});
@@ -240,19 +326,28 @@ export default function mnemoExtension(pi: ExtensionAPI) {
 		name: "mnemo_put",
 		label: "mnemo: put document",
 		description:
-			"Upload or replace a document. The body is markdown as-is; the key is a string and slashes " +
-			'are fine, so "sections/replication.md" is a valid key. Processing is asynchronous: readiness ' +
-			"shows up in mnemo_list with status=ready.",
+			"Store durable knowledge in the bank: a decision and its reasoning, a finding, a runbook, a " +
+			"vendor quirk. The body is markdown as-is; the key is a string and slashes are fine, so " +
+			"sections/replication.md is a valid key. " +
+			"This is also the correction mechanism: when a retrieved document turns out to be wrong, put a " +
+			"document saying what it claimed and what is true — the newer revision supersedes it. " +
+			"Not for the conversation itself: processing is asynchronous, and the document becomes " +
+			"searchable once mnemo_list shows status=ready.",
 		promptSnippet: "Upload a document into the knowledge base",
+		promptGuidelines: [
+			"Use mnemo_put to record a decision, finding or correction worth keeping, and when a stored document proves wrong.",
+		],
 		annotations: { destructiveHint: false, idempotentHint: true },
 		parameters: Type.Object({
 			key: Type.String({ description: "Document key" }),
 			markdown: Type.String({ description: "Markdown content" }),
 			bank: Type.Optional(Type.String()),
 		}),
-		async execute(_id, params, signal) {
+		async execute(_id, params, signal, _onUpdate, ctx) {
+			const { cred, bank } = target(ctx, params.bank);
 			const res = (await call(
-				docPath(bankOf(params.bank), params.key),
+				cred,
+				docPath(bank, params.key),
 				{ method: "PUT", headers: { "content-type": "text/markdown" }, body: params.markdown },
 				signal,
 			)) as { status: string; generation: number; unchanged: boolean };

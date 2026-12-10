@@ -387,6 +387,8 @@ async fn bank_stats(
 struct DocumentSummary {
     bank: String,
     key: String,
+    /// Название: первая строка-заголовок. Пустое, если в markdown заголовка нет.
+    title: String,
     status: String,
     generation: i32,
     active_generation: Option<i32>,
@@ -722,6 +724,7 @@ fn document_summary(r: &Row) -> DocumentSummary {
     DocumentSummary {
         bank: r.get("bank_key"),
         key: r.get("key"),
+        title: r.get("title"),
         status: r.get("status"),
         generation: r.get("generation"),
         active_generation: r.get("active_generation"),
