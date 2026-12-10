@@ -12,7 +12,8 @@ ordinary key.
 ## Retrieving
 
 - Start with `mnemo_search`: hybrid dense + full-text, so a Russian query finds English text and
-  vice versa. It returns ranked **snippets**, not full text.
+  vice versa. The result is JSON — `found` plus `items[]` with `doc`, `chunk`, `tokens`, `section`,
+  `snippet` and `truncated`; a snippet is a passage, not the document.
 - `mnemo_get <key>` when the snippet is the right passage but the answer needs what surrounds it.
   Long documents arrive in parts; the tail names the offset to continue from.
 - `mnemo_list` for coverage and recency. Every line is path, title, status and last change — enough

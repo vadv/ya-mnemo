@@ -134,22 +134,49 @@ const SNIPPET_CHARS = 600;
 /** Столько символов документа за один вызов: больше одного вызова в контекст не влезает. */
 const GET_CAP_CHARS = 24_000;
 
-/** Сниппет: чанк целиком в контекст не тащим, но и обрыв на полуслове не годится. */
-function clip(md: string): string {
-	if (md.length <= SNIPPET_CHARS) return md.trim();
-	const cut = md.lastIndexOf(" ", SNIPPET_CHARS);
-	return `${md.slice(0, cut > 0 ? cut : SNIPPET_CHARS).trim()}…`;
+/** Сниппет: чанк целиком в контекст не тащим. Возвращает текст и признак обрезки. */
+function clip(md: string): { text: string; truncated: boolean } {
+	// Тройные и более переносы в markdown — это пустые строки между блоками; в JSON
+	// каждый стоит два символа экранирования, а структуры не добавляет.
+	const clean = md.trim().replace(/\n{3,}/g, "\n\n");
+	if (clean.length <= SNIPPET_CHARS) return { text: clean, truncated: false };
+	const cut = clean.lastIndexOf(" ", SNIPPET_CHARS);
+	return { text: clean.slice(0, cut > 0 ? cut : SNIPPET_CHARS).trim(), truncated: true };
 }
 
+/**
+ * Раздел чанка. `heading_path` пуст у чанка, который начинается с h1 (заголовок
+ * документа и есть раздел), так что берём первый заголовок из самого текста.
+ */
+function first_heading(md: string): string {
+	const line = md.split("\n").find((l) => l.startsWith("#"));
+	return line ? line.replace(/^#+\s*/, "").trim() : "";
+}
+
+
+/**
+ * Выдача поиска — JSON по полям, а не markdown-простыня: у модели есть явные
+ * поля (документ, чанк, раздел, фрагмент) и флаг обрезки, и она не принимает
+ * обрыв за конец мысли. Аннотация «где читать целиком» живёт в description
+ * инструмента, а не в каждом результате.
+ */
 function fmtItems(items: SearchItem[]): string {
-	if (items.length === 0) return "nothing found";
-	const body = items
-		.map((it, i) => {
-			const where = it.heading_path ? ` › ${it.heading_path}` : "";
-			return `[${i + 1}] ${it.document_key}${where} (chunk ${it.chunk_no})\n${clip(it.markdown)}`;
-		})
-		.join("\n\n");
-	return `${body}\n\nFull text of any hit: mnemo_get with its document_key.`;
+	if (items.length === 0) return JSON.stringify({ items: [], found: 0 });
+	return JSON.stringify({
+		found: items.length,
+		items: items.map((it, i) => {
+			const snippet = clip(it.markdown);
+			return {
+				n: i + 1,
+				doc: it.document_key,
+				chunk: it.chunk_no,
+				tokens: it.tokens,
+				section: it.heading_path || first_heading(it.markdown),
+				snippet: snippet.text,
+				truncated: snippet.truncated,
+			};
+		}),
+	});
 }
 
 export default function mnemoExtension(pi: ExtensionAPI) {
@@ -165,8 +192,9 @@ export default function mnemoExtension(pi: ExtensionAPI) {
 		description:
 			"Hybrid search over this project's knowledge base — BGE-M3 dense vectors plus full-text search, " +
 			"merged with RRF, so a Russian question finds English text and vice versa. " +
-			"Returns ranked hits with their document key, heading path and a snippet — the full text is " +
-			"mnemo_get's job. " +
+			"Returns JSON — {found, items:[{n, doc, chunk, tokens, section, snippet, truncated}]}. " +
+			"snippet is a passage, not the document: truncated true means the passage was cut, and " +
+			"mnemo_get with that doc gives the whole text. " +
 			"Call this at the start of a non-trivial task: the bank holds what the repository does not — " +
 			"design notes, past decisions, corrections, vendor specifics. " +
 			"If nothing comes back, retry once with the domain vocabulary the documents would use rather " +
