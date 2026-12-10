@@ -2,6 +2,7 @@ mod acceptance;
 mod api;
 mod auth;
 mod chunk;
+mod cli;
 mod config;
 mod db;
 mod embed;
@@ -101,6 +102,8 @@ struct Opts {
     scope: Option<String>,
     label: Option<String>,
     positional: Vec<String>,
+    /// `--db` передан явно: прямой доступ к базе — только сервер и первый ключ.
+    db_explicit: bool,
 }
 
 impl Opts {
@@ -108,6 +111,7 @@ impl Opts {
         let mut o = Self {
             model: PathBuf::from(DEFAULT_MODEL),
             db: std::env::var("MNEMO_DATABASE_URL").unwrap_or_else(|_| DEFAULT_DB.to_string()),
+            db_explicit: std::env::var("MNEMO_DATABASE_URL").is_ok(),
             min: 400,
             max: 800,
             bank: None,
@@ -126,7 +130,10 @@ impl Opts {
             let mut value = || it.next().cloned().unwrap_or_default();
             match a.as_str() {
                 "--model" => o.model = PathBuf::from(value()),
-                "--db" => o.db = value(),
+                "--db" => {
+                    o.db = value();
+                    o.db_explicit = true;
+                }
                 "--min" => o.min = value().parse().unwrap(),
                 "--max" => o.max = value().parse().unwrap(),
                 "--bank" | "-b" => o.bank = Some(value()),
@@ -162,9 +169,108 @@ fn count_fn(t: &tokenizers::Tokenizer) -> impl Fn(&str) -> usize + '_ {
 
 /// `mnemo admin create-key | list-keys | revoke-key` — выдача и отзыв ключей.
 ///
-/// Первый админский ключ выдаётся только этой командой и напрямую в базу:
-/// у сервиса нет ни bootstrap-токена, ни ключа по умолчанию (§10).
+/// По умолчанию всё идёт через API с ключом из `~/.config/mnemo/config.toml`: база
+/// прикладному пользователю не нужна. Прямой путь в базу остаётся один — первый
+/// админский ключ, и только когда `--db` передан явно (§10: у сервиса нет
+/// ни bootstrap-токена, ни ключа по умолчанию).
 async fn admin_cmd(o: &Opts) -> anyhow::Result<()> {
+    let cred = cli::resolve(o.url.clone(), o.key.clone(), None);
+    if cred.base_url.is_some() {
+        return admin_via_api(&cred, o).await;
+    }
+    if !o.db_explicit {
+        anyhow::bail!(
+            "нужен адрес сервиса: base_url и api_key в {} (или MNEMO_BASE_URL/MNEMO_API_KEY);\n\
+             прямой доступ к базе — только для первого ключа: добавьте --db URL",
+            cli::config_path().display()
+        );
+    }
+    admin_via_db(o).await
+}
+
+/// Выдача и отзыв через API: тот же HTTP, что и у расширения pi.
+async fn admin_via_api(cred: &cli::Credentials, o: &Opts) -> anyhow::Result<()> {
+    let (base, key) = cred.service()?;
+    match o.positional.first().map(String::as_str).unwrap_or("") {
+        "create-key" => {
+            let scope = o.scope.clone().unwrap_or_else(|| "admin".to_string());
+            let bank = o.bank.clone();
+            let label = o.label.clone().unwrap_or_default();
+            if scope == "admin" && bank.is_some() {
+                anyhow::bail!("админскому ключу банк не нужен");
+            }
+            if scope == "bank" && bank.is_none() {
+                anyhow::bail!("для scope=bank нужен --bank B");
+            }
+            let body = serde_json::json!({ "scope": scope, "bank": bank, "label": label });
+            let res = cli::call(
+                "POST",
+                &format!("{}/v1/admin/keys", base.trim_end_matches('/')),
+                key,
+                Some(("application/json", body.to_string())),
+            )?;
+            // Полный ключ печатается один раз и больше нигде не появляется.
+            println!("{}", res["key"].as_str().unwrap_or_default());
+            eprintln!(
+                "key_id {}  scope {scope}  банк {}",
+                res["key_id"].as_str().unwrap_or("-"),
+                bank.unwrap_or_else(|| "-".into())
+            );
+        }
+        "list-keys" => {
+            let res = cli::call(
+                "GET",
+                &format!("{}/v1/admin/keys", base.trim_end_matches('/')),
+                key,
+                None,
+            )?;
+            let rows = res["keys"].as_array().cloned().unwrap_or_default();
+            if rows.is_empty() {
+                eprintln!(
+                    "ключей нет; выдайте первый: mnemo admin create-key --db URL --scope admin"
+                );
+            }
+            for k in &rows {
+                let g = |f: &str| k[f].as_str().unwrap_or("-").to_string();
+                println!(
+                    "{}  {:<7}  банк {:<16}  {:<12}  создан {}  последний {}  {}",
+                    g("key_id"),
+                    g("scope"),
+                    g("bank"),
+                    g("label"),
+                    g("created_at"),
+                    g("last_used_at"),
+                    if k["revoked_at"].is_null() {
+                        ""
+                    } else {
+                        "ОТОЗВАН"
+                    }
+                );
+            }
+        }
+        "revoke-key" => {
+            let id = o
+                .positional
+                .get(1)
+                .ok_or_else(|| anyhow::anyhow!("нужен UUID: mnemo admin revoke-key <UUID>"))?;
+            id.parse::<uuid::Uuid>()?;
+            cli::call(
+                "DELETE",
+                &format!("{}/v1/admin/keys/{id}", base.trim_end_matches('/')),
+                key,
+                None,
+            )?;
+            eprintln!("ключ {id} отозван");
+        }
+        other => anyhow::bail!(
+            "неизвестная команда admin: {other} (create-key | list-keys | revoke-key)"
+        ),
+    }
+    Ok(())
+}
+
+/// Первый ключ и отладка на сервере: прямо в базу, адрес берётся только из `--db`.
+async fn admin_via_db(o: &Opts) -> anyhow::Result<()> {
     let sub = o.positional.first().map(String::as_str).unwrap_or("");
     let url = o.db.clone();
     let mut client = db::connect_migrated(&url).await?;
@@ -410,7 +516,66 @@ fn qsql(o: &Opts) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Загрузка корпуса через API: файлы уходят как есть, чанкуют и кодируют их на
+/// стороне сервиса. Локальный путь ниже остаётся для dev — он гоняет чанкер сам.
+async fn ingest_via_api(cred: &cli::Credentials, o: &Opts) -> anyhow::Result<()> {
+    let (base, key) = cred.service()?;
+    let corpus = o
+        .corpus
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("укажи --corpus DIR"))?;
+    anyhow::ensure!(corpus.is_dir(), "{} не директория", corpus.display());
+
+    let mut files = walk(&corpus, "md")?;
+    files.sort();
+    if let Some(n) = o.limit {
+        files.truncate(n);
+    }
+    let mut ok = 0usize;
+    let mut failed = 0usize;
+    for path in &files {
+        let Ok(src) = std::fs::read_to_string(path) else {
+            tracing::warn!(file = %path.display(), "файл пропущен: не utf-8");
+            failed += 1;
+            continue;
+        };
+        let rel = path
+            .strip_prefix(&corpus)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        // Банк по умолчанию — первый сегмент пути; корневые файлы не имеют банка.
+        let bank = cred
+            .bank
+            .clone()
+            .unwrap_or_else(|| rel.split('/').next().unwrap_or("_root").to_string());
+        let bank = if rel.contains('/') {
+            bank
+        } else {
+            "_root".to_string()
+        };
+        match cli::call(
+            "PUT",
+            &cli::doc_url(base, &bank, &rel),
+            key,
+            Some(("text/markdown", src)),
+        ) {
+            Ok(_) => ok += 1,
+            Err(e) => {
+                failed += 1;
+                tracing::error!(file = %rel, "не принято: {e}");
+            }
+        }
+    }
+    println!("принято {ok}, с ошибкой {failed}");
+    Ok(())
+}
+
 async fn ingest(o: &Opts) -> anyhow::Result<()> {
+    let cred = cli::resolve(o.url.clone(), o.key.clone(), o.bank.clone());
+    if cred.base_url.is_some() {
+        return ingest_via_api(&cred, o).await;
+    }
     let corpus = o
         .corpus
         .clone()
@@ -695,11 +860,13 @@ async fn search_via_api(
     limit: i32,
 ) -> anyhow::Result<()> {
     let bank = bank.ok_or_else(|| anyhow::anyhow!("нужен банк: --bank или -b"))?;
-    let url = format!("{}/v1/banks/{bank}/search", url.trim_end_matches('/'));
-    let mut res = ureq::post(&url)
-        .header("authorization", format!("Bearer {key}"))
-        .send_json(serde_json::json!({ "query": text, "limit": limit }))?;
-    let res: serde_json::Value = serde_json::from_str(&res.body_mut().read_to_string()?)?;
+    let body = serde_json::json!({ "query": text, "limit": limit });
+    let res = cli::call(
+        "POST",
+        &format!("{}/v1/banks/{bank}/search", url.trim_end_matches('/')),
+        key,
+        Some(("application/json", body.to_string())),
+    )?;
     let items = res["items"].as_array().cloned().unwrap_or_default();
     if items.is_empty() {
         println!("ничего не найдено");
@@ -731,15 +898,10 @@ async fn search_cmd(o: &Opts) -> anyhow::Result<()> {
     let text = o.arg(0)?;
     let limit = o.limit.unwrap_or(8).min(50) as i32;
 
-    let url = o.url.clone().or_else(|| std::env::var("MNEMO_BASE_URL").ok());
-    if let Some(url) = url {
-        let key = o
-            .key
-            .clone()
-            .or_else(|| std::env::var("MNEMO_API_KEY").ok())
-            .filter(|k| !k.is_empty())
-            .ok_or_else(|| anyhow::anyhow!("нужен ключ: --key или MNEMO_API_KEY"))?;
-        return search_via_api(&url, &key, o.bank.as_deref(), &text, limit).await;
+    let cred = cli::resolve(o.url.clone(), o.key.clone(), o.bank.clone());
+    if cred.base_url.is_some() {
+        let (url, key) = cred.service()?;
+        return search_via_api(url, key, cred.bank.as_deref(), &text, limit).await;
     }
 
     let (tok, enc) = embed::load_pair(&o.model)?;
