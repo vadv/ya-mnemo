@@ -157,7 +157,7 @@ async fn boot(cfg: &Config, ph: &mut obs::Phases) -> anyhow::Result<()> {
     let mut boot = crate::migrate::connect_raw(cfg.database_url.as_deref().unwrap())
         .await
         .context("соединение для миграций")?;
-    let applied = match crate::migrate::apply(&mut boot, &cfg.migrations_dir()).await {
+    let applied = match crate::migrate::apply(&mut boot).await {
         Ok(v) => v,
         Err(e) => {
             t.fail(&e);
@@ -169,7 +169,6 @@ async fn boot(cfg: &Config, ph: &mut obs::Phases) -> anyhow::Result<()> {
     tracing::info!(
         applied = ?applied,
         already_up_to_date = applied.is_empty(),
-        migrations_dir = %cfg.migrations_dir().display(),
         "миграции применены"
     );
     ph.step("migrations");

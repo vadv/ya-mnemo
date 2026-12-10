@@ -1,5 +1,3 @@
-use std::path::Path;
-
 use anyhow::Context;
 use tokio_postgres::{Client, NoTls};
 
@@ -239,13 +237,13 @@ pub fn vector_literal(v: &[f32]) -> String {
 
 /// Применяет миграции и возвращает соединение. Единая точка входа и для
 /// сервиса, и для CLI: единственный источник истины по схеме — миграции.
-pub async fn connect_migrated(url: &str, migrations: &Path) -> anyhow::Result<Client> {
+pub async fn connect_migrated(url: &str) -> anyhow::Result<Client> {
     let (mut client, conn) = tokio_postgres::connect(url, NoTls).await?;
     tokio::spawn(async move {
         if let Err(e) = conn.await {
             tracing::error!(error = %e, "соединение с PostgreSQL закрыто");
         }
     });
-    crate::migrate::apply(&mut client, migrations).await?;
+    crate::migrate::apply(&mut client).await?;
     Ok(client)
 }

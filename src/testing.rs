@@ -304,8 +304,7 @@ pub async fn boot_with(
     // Порядок важен: на совсем пустой базе truncate ещё не чему делать,
     // поэтому сначала миграции, и только потом очистка.
     let mut boot = crate::migrate::connect_raw(db_url).await?;
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("sql/migrations");
-    crate::migrate::apply(&mut boot, &dir).await?;
+    crate::migrate::apply(&mut boot).await?;
     boot.batch_execute("truncate chunks, documents, banks, api_keys restart identity cascade")
         .await?;
     drop(boot);

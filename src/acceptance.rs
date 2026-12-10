@@ -77,12 +77,11 @@ async fn applying_migrations_twice_is_a_noop() {
     let url = db!();
     let _guard = db_lock().await;
 
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("sql/migrations");
     let mut client = crate::migrate::connect_raw(&url).await.expect("соединение");
-    crate::migrate::apply(&mut client, &dir)
+    crate::migrate::apply(&mut client)
         .await
         .expect("первый apply");
-    let second = crate::migrate::apply(&mut client, &dir)
+    let second = crate::migrate::apply(&mut client)
         .await
         .expect("второй apply");
     assert!(
@@ -97,23 +96,20 @@ async fn database_newer_than_binary_is_rejected() {
     let url = db!();
     let _guard = db_lock().await;
 
-    // Временный каталог: настоящие миграции плюс «будущая» 9999. Без настоящих
-    // сработала бы защита от downgrade раньше, и проверка была бы не та.
-    let tmp = std::env::temp_dir().join(format!("mnemo-future-{}", std::process::id()));
-    let real = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("sql/migrations");
-    let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(&tmp).unwrap();
-    for f in std::fs::read_dir(&real).unwrap() {
-        let path = f.unwrap().path();
-        std::fs::copy(&path, tmp.join(path.file_name().unwrap())).unwrap();
-    }
-    std::fs::write(tmp.join("9999_future.sql"), "select 1;\n").unwrap();
-
+    // Миграции включены в бинарь компиляцией, поэтому «будущая» версия
+    // создаётся записью в schema_migrations — того и требует защита.
     let mut client = crate::migrate::connect_raw(&url).await.expect("соединение");
-    crate::migrate::apply(&mut client, &tmp)
+    crate::migrate::apply(&mut client)
         .await
-        .expect("будущая миграция применена");
-    let err = crate::migrate::apply(&mut client, &real)
+        .expect("схема приведена");
+    client
+        .execute(
+            "insert into schema_migrations (version, name, checksum) values (9999, 'future', 'x')",
+            &[],
+        )
+        .await
+        .expect("запись о будущей миграции вставлена");
+    let err = crate::migrate::apply(&mut client)
         .await
         .expect_err("старая схема не должна стартовать");
     assert!(
@@ -126,8 +122,6 @@ async fn database_newer_than_binary_is_rejected() {
         .execute("delete from schema_migrations where version = 9999", &[])
         .await
         .expect("запись о будущей миграции удалена");
-    drop(client);
-    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 // ── Очередь и воркер ────────────────────────────────────────────────────────

@@ -24,11 +24,6 @@ const DEFAULT_MODEL: &str = "models/bge-m3";
 /// URL базы по умолчанию; `MNEMO_DATABASE_URL` перекрывает его, `--db` — оба.
 const DEFAULT_DB: &str = "postgres://127.0.0.1:5432/mnemo";
 
-/// Каталог миграций — единственный источник истины по схеме.
-fn migrations_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("sql/migrations")
-}
-
 /// jemalloc глобальным аллокатором: см. комментарий к зависимости в Cargo.toml.
 ///
 /// Конфиг (`dirty_decay_ms`, `background_thread`, `metadata_thp`) задаётся не
@@ -165,8 +160,7 @@ fn count_fn(t: &tokenizers::Tokenizer) -> impl Fn(&str) -> usize + '_ {
 async fn admin_cmd(o: &Opts) -> anyhow::Result<()> {
     let sub = o.positional.first().map(String::as_str).unwrap_or("");
     let url = o.db.clone();
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("sql/migrations");
-    let mut client = db::connect_migrated(&url, &dir).await?;
+    let mut client = db::connect_migrated(&url).await?;
 
     match sub {
         "create-key" => {
@@ -419,7 +413,7 @@ async fn ingest(o: &Opts) -> anyhow::Result<()> {
     let (tok, enc) = embed::load_pair(&o.model)?;
     let count = count_fn(&tok);
     let spans = spans_fn(&tok);
-    let mut client = db::connect_migrated(&o.db, &migrations_dir()).await?;
+    let mut client = db::connect_migrated(&o.db).await?;
 
     let mut files: Vec<PathBuf> = walk(&corpus, "md")?;
     files.sort();
@@ -625,7 +619,7 @@ async fn eval(o: &Opts) -> anyhow::Result<()> {
     }
 
     let (tok, enc) = embed::load_pair(&o.model)?;
-    let client = &mut db::connect_migrated(&o.db, &migrations_dir()).await?;
+    let client = &mut db::connect_migrated(&o.db).await?;
 
     let k_recall = 20;
     let k_gain = 10;
@@ -697,7 +691,7 @@ async fn search_cmd(o: &Opts) -> anyhow::Result<()> {
     let qvec = enc.encode(&tok, text.as_str())?;
     let encode_ms = t0.elapsed().as_millis();
 
-    let client = &mut db::connect_migrated(&o.db, &migrations_dir()).await?;
+    let client = &mut db::connect_migrated(&o.db).await?;
     let t0 = std::time::Instant::now();
     let rows = client
         .query(

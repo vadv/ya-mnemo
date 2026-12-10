@@ -47,10 +47,6 @@ impl Config {
     pub fn max_pending_documents(&self) -> i64 {
         self.max_pending_documents.unwrap_or(1000) as i64
     }
-    /// Каталог миграций лежит рядом с бинарём в исходном дереве.
-    pub fn migrations_dir(&self) -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("sql/migrations")
-    }
 }
 
 /// Читает TOML и применяет правила из §4 architecture.md.

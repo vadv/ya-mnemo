@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context};
 use sha2::{Digest, Sha256};
@@ -18,26 +17,35 @@ pub struct Migration {
     pub sql: String,
 }
 
-/// Читает каталог миграций и проверяет, что версии не дублируются.
-pub fn load(dir: &Path) -> anyhow::Result<Vec<Migration>> {
-    let mut entries: Vec<PathBuf> = Vec::new();
-    let rd =
-        std::fs::read_dir(dir).with_context(|| format!("каталог миграций {}", dir.display()))?;
-    for e in rd.flatten() {
-        let p = e.path();
-        if p.extension().and_then(|s| s.to_str()) == Some("sql") {
-            entries.push(p);
-        }
-    }
-    entries.sort();
+/// Миграции, включённые в бинарь на компиляции: `имя файла`, SQL.
+///
+/// Файлы в `sql/migrations/` остаются единственным источником истины по
+/// схеме, но читаются `include_str!` на компиляции, а не в рантайме:
+/// `env!("CARGO_MANIFEST_DIR")` — это путь машины сборки, в проде его нет,
+/// и релизный бинарь искал бы SQL в каталоге CI-раннера.
+///
+/// Новая миграция — новый файл и новая строка здесь; порядок задаёт номер
+/// в имени файла, он же проверяется при разборе.
+pub const MIGRATIONS: &[(&str, &str)] = &[
+    (
+        "0001_init.sql",
+        include_str!("../sql/migrations/0001_init.sql"),
+    ),
+    (
+        "0002_search_fn.sql",
+        include_str!("../sql/migrations/0002_search_fn.sql"),
+    ),
+    (
+        "0003_api_keys.sql",
+        include_str!("../sql/migrations/0003_api_keys.sql"),
+    ),
+];
 
+/// Разбирает встроенные миграции и проверяет, что версии не дублируются.
+pub fn load() -> anyhow::Result<Vec<Migration>> {
     let mut out = Vec::new();
     let mut seen = BTreeMap::new();
-    for p in entries {
-        let fname = p
-            .file_name()
-            .and_then(|s| s.to_str())
-            .context("имя файла")?;
+    for (fname, sql) in MIGRATIONS {
         let version: i64 = fname
             .split('_')
             .next()
@@ -46,12 +54,11 @@ pub fn load(dir: &Path) -> anyhow::Result<Vec<Migration>> {
         if let Some(prev) = seen.insert(version, fname.to_string()) {
             bail!("дублирующаяся версия миграции {version}: {prev} и {fname}");
         }
-        let sql = std::fs::read_to_string(&p).with_context(|| format!("чтение {fname}"))?;
         out.push(Migration {
             version,
-            name: fname.to_string(),
+            name: (*fname).to_string(),
             checksum: sha256(sql.as_bytes()),
-            sql,
+            sql: (*sql).to_string(),
         });
     }
     Ok(out)
@@ -62,8 +69,8 @@ pub fn load(dir: &Path) -> anyhow::Result<Vec<Migration>> {
 /// Forward-only: миграции с номерами выше последних известных — это БД новее
 /// бинаря, и такой запуск считается неудачным, а не «продолжаем как ни в чём
 /// не бывало». Downgrade не поддерживается в принципе.
-pub async fn apply(client: &mut Client, dir: &Path) -> anyhow::Result<Vec<i64>> {
-    let migrations = load(dir)?;
+pub async fn apply(client: &mut Client) -> anyhow::Result<Vec<i64>> {
+    let migrations = load()?;
 
     // Миграции применяются под session-level advisory lock: два процесса,
     // стартовавших одновременно, не применяют одну и ту же миграцию дважды.
@@ -92,7 +99,7 @@ pub async fn apply(client: &mut Client, dir: &Path) -> anyhow::Result<Vec<i64>> 
         tokio::time::sleep(LOCK_POLL).await;
     }
     // Lock снимается вручную: session-level, сам по себе он не освобождается.
-    let applied = match run(client, dir, &migrations).await {
+    let applied = match run(client, &migrations).await {
         Ok(v) => v,
         Err(e) => {
             let _ = client
@@ -112,11 +119,7 @@ pub async fn apply(client: &mut Client, dir: &Path) -> anyhow::Result<Vec<i64>> 
     Ok(applied)
 }
 
-async fn run(
-    client: &mut Client,
-    dir: &Path,
-    migrations: &[Migration],
-) -> anyhow::Result<Vec<i64>> {
+async fn run(client: &mut Client, migrations: &[Migration]) -> anyhow::Result<Vec<i64>> {
     client
         .batch_execute(
             "create table if not exists schema_migrations (
@@ -145,9 +148,8 @@ async fn run(
     {
         // В БД есть версия, которой нет в бинаре: значит бинарь старше схемы.
         bail!(
-            "БД новее бинаря: применена миграция {v} ({name}), \
-             которой нет в {}. Downgrade запрещён — обновите бинарь.",
-            dir.display()
+            "БД новее бинаря: применена миграция {v} ({name}), которой в этом бинаре нет. \
+             Downgrade запрещён — обновите бинарь."
         );
     }
     for (v, cs) in &done {
@@ -204,22 +206,41 @@ pub async fn connect_raw(url: &str) -> anyhow::Result<Client> {
 mod tests {
     use super::*;
 
+    /// Каждый .sql в каталоге обязан быть в списке: забыть строку — значит
+    /// молча не применить миграцию, и база уедет в состояние «схемы нет».
     #[test]
-    fn load_rejects_duplicate_versions_and_bad_names() {
-        let dir = std::env::temp_dir().join(format!("mnemo_mig_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("0001_a.sql"), "select 1;").unwrap();
-        std::fs::write(dir.join("0002_b.sql"), "select 2;").unwrap();
-        std::fs::write(dir.join("not_a_migration.sql"), "select 3;").unwrap();
-        assert!(load(&dir).is_err(), "файл без номера должен отклоняться");
-        std::fs::remove_file(dir.join("not_a_migration.sql")).unwrap();
-        std::fs::write(dir.join("0001_dup.sql"), "select 9;").unwrap();
-        assert!(
-            load(&dir).is_err(),
-            "дублирующаяся версия должна отклоняться"
+    fn every_migration_file_is_listed() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("sql/migrations");
+        let on_disk: Vec<String> = std::fs::read_dir(&dir)
+            .expect("каталог миграций в дереве исходников")
+            .flatten()
+            .filter_map(|e| e.file_name().to_str().map(String::from))
+            .filter(|n| n.ends_with(".sql"))
+            .collect();
+        assert!(!on_disk.is_empty(), "в каталоге нет миграций: {:?}", dir);
+        for name in &on_disk {
+            assert!(
+                MIGRATIONS.iter().any(|(n, _)| n == name),
+                "{name} лежит в sql/migrations, но её нет в migrate::MIGRATIONS"
+            );
+        }
+        assert_eq!(
+            MIGRATIONS.len(),
+            on_disk.len(),
+            "список разошёлся с каталогом"
         );
-        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Версии уникальны и идут по возрастанию — порядок применения.
+    #[test]
+    fn versions_are_unique_and_ascending() {
+        let migrations = load().expect("разбор встроенных миграций");
+        let mut versions = migrations.iter().map(|m| m.version);
+        let mut prev = versions.next().expect("миграции есть");
+        for v in versions {
+            assert!(v > prev, "порядок миграций нарушен: {v} идёт после {prev}");
+            prev = v;
+        }
     }
 
     #[test]
