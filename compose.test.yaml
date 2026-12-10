@@ -1,0 +1,29 @@
+# Тестовый PostgreSQL для приёмочных тестов и CI.
+#
+# Один и тот же механизм локально и в GitHub Actions, чтобы «у меня проходит»
+# не расходилось с CI. Продакшн-инстанс (нативный, порт 5433) этот контейнер
+# не трогает: тесты слушают 55432.
+#
+#   docker compose -f compose.test.yaml up -d --wait
+#   MNEMO_TEST_DATABASE_URL=postgres://mnemo:mnemo@127.0.0.1:55432/mnemo_test cargo test
+#   docker compose -f compose.test.yaml down -v
+services:
+  pg:
+    image: pgvector/pgvector:pg18
+    environment:
+      POSTGRES_USER: mnemo
+      POSTGRES_PASSWORD: mnemo
+      POSTGRES_DB: mnemo_test
+    ports:
+      - "127.0.0.1:55432:5432"
+    # Данные в tmpfs: тесту не нужна durability, зато не остаётся мусора.
+    # Монтируем весь /var/lib/postgresql: в образах PG18+ данные лежат в
+    # подкаталоге с major-версией, и mount на .../data образ считает
+    # остатком от старого образа и отказывается стартовать.
+    tmpfs:
+      - /var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U mnemo -d mnemo_test"]
+      interval: 2s
+      timeout: 3s
+      retries: 20

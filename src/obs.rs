@@ -1,0 +1,91 @@
+use std::time::Instant;
+
+use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
+
+/// Структурированные JSON-логи (§11 architecture.md). Уровень — `RUST_LOG`.
+///
+/// Писатель — stderr: stdout остаётся свободным под данные (например,
+/// `mnemo qvec` отдаёт вектор в stdout для подстановки в SQL).
+pub fn init() {
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("info,mnemo=debug,tokio_postgres=warn"));
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(fmt::layer().json().with_writer(std::io::stderr))
+        .init();
+}
+
+/// Пофазный таймер старта: каждая фаза логируется с собственной длительностью
+/// и с временем от начала процесса. По этому логу видно, куда ушло время
+/// холодного старта — конфиг, пул, миграции или загрузка весов.
+pub struct Phases {
+    boot: Instant,
+    last: Instant,
+    last_phase: &'static str,
+}
+
+impl Phases {
+    pub fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            boot: now,
+            last: now,
+            last_phase: "(none)",
+        }
+    }
+
+    /// Последняя завершённая фаза: печатается при падении, чтобы было видно,
+    /// на чём встал процесс.
+    pub fn last(&self) -> &'static str {
+        self.last_phase
+    }
+
+    pub fn step(&mut self, phase: &'static str) {
+        let now = Instant::now();
+        tracing::info!(
+            phase,
+            phase_ms = now.duration_since(self.last).as_millis() as u64,
+            since_start_ms = now.duration_since(self.boot).as_millis() as u64,
+            "фаза старта"
+        );
+        self.last = now;
+        self.last_phase = phase;
+    }
+}
+
+/// Начало измеренной операции. Пара `started` + `log` — вместо макроса:
+/// макрос с произвольным списком полей `tracing` упирается в `tt`-повторы,
+/// а явная строка на месте чтения понятнее.
+#[must_use = "результат надо залогировать через log()"]
+pub fn start(op: &'static str) -> OpTimer {
+    OpTimer {
+        op,
+        started: Instant::now(),
+    }
+}
+
+pub struct OpTimer {
+    op: &'static str,
+    started: Instant,
+}
+
+impl OpTimer {
+    /// Длительность в миллисекундах — для подстановки в свои поля.
+    pub fn elapsed_ms(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64
+    }
+
+    /// Логирует удачу операции.
+    pub fn ok(&self) -> u64 {
+        let ms = self.elapsed_ms();
+        tracing::info!(op = self.op, elapsed_ms = ms, "операция");
+        ms
+    }
+
+    /// Логирует неудачу: дорогих сбоев обычно как раз и не видно в логах.
+    pub fn fail(&self, e: &anyhow::Error) -> u64 {
+        let ms = self.elapsed_ms();
+        tracing::error!(op = self.op, elapsed_ms = ms, error = %e, "операция неудачна");
+        ms
+    }
+}

@@ -1,0 +1,1033 @@
+//! HTTP API: банки, документы, диагностика и OpenAPI (§10 architecture.md).
+//!
+//! Запись документа намеренно асинхронная: запрос валидирует и режет markdown
+//! синхронно, чтобы непригодный документ отклонился сразу, а эмбеддинги считаются
+//! воркером. Ответ 202 значит «принято», а не «проиндексировано».
+
+use std::sync::Arc;
+
+use axum::extract::{Path, Query, Request, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use sha2::{Digest, Sha256};
+use tokio_postgres::Row;
+use utoipa::{OpenApi, ToSchema};
+
+use crate::chunk;
+use crate::db;
+use crate::error::ApiError;
+use crate::obs;
+
+/// Жёсткий лимит тела запроса (§12). Ограничивается до чтения в память.
+pub const MAX_BODY_BYTES: usize = 10 * 1024 * 1024;
+/// Ключ документа/банка: непрозрачная строка, но не бесконечная.
+pub const MAX_KEY_BYTES: usize = 1024;
+
+#[derive(OpenApi)]
+#[openapi(
+    paths(
+        list_banks,
+        create_bank,
+        post_document,
+        put_document,
+        list_documents,
+        get_document,
+        delete_document,
+        bank_stats,
+        status,
+        search,
+    ),
+    components(schemas(
+        BankList,
+        BankStats,
+        DocumentList,
+        DocumentState,
+        DocumentSummary,
+        SearchResponse,
+        SearchItem,
+        ServiceStatus,
+        ErrorBody
+    ))
+)]
+struct ApiDoc;
+
+#[derive(serde::Serialize, ToSchema)]
+struct ErrorBody {
+    code: String,
+    message: String,
+    retryable: bool,
+}
+
+pub fn router(state: Arc<super::service::AppState>) -> Router<()> {
+    // Состояние объявлено в типе роутера: обработчики берут State<Arc<AppState>>,
+    // а Router::new() по умолчанию — это Router<()>.
+    let r: Router<Arc<super::service::AppState>> = Router::new()
+        .route("/health/live", get(live))
+        .route("/health/ready", get(ready))
+        .route("/openapi.json", get(openapi))
+        .route("/v1/status", get(status))
+        .route("/v1/banks", get(list_banks).post(create_bank))
+        .route("/v1/banks/{bank}/stats", get(bank_stats))
+        .route("/v1/banks/{bank}/search", post(search))
+        .route(
+            "/v1/banks/{bank}/documents",
+            get(list_documents).post(post_document),
+        )
+        .route(
+            "/v1/banks/{bank}/documents/{*key}",
+            get(get_document).put(put_document).delete(delete_document),
+        )
+        // Тело ограничено до чтения, иначе один большой PUT положит процесс.
+        .layer(tower_http::limit::RequestBodyLimitLayer::new(
+            MAX_BODY_BYTES,
+        ))
+        // observe — внешний слой: он видит и 413 от ограничения тела тоже.
+        .layer(axum::middleware::from_fn_with_state(state.clone(), observe));
+    r.with_state(state)
+}
+
+async fn live() -> StatusCode {
+    StatusCode::OK
+}
+
+async fn ready(State(s): State<Arc<super::service::AppState>>) -> Response {
+    if s.is_ready() {
+        (StatusCode::OK, "ready").into_response()
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, "loading").into_response()
+    }
+}
+
+async fn openapi() -> Json<serde_json::Value> {
+    Json(serde_json::to_value(ApiDoc::openapi()).expect("OpenAPI строится"))
+}
+
+/// Request id, маршрут, статус и длительность — на каждый запрос (§11).
+async fn observe(
+    State(s): State<Arc<super::service::AppState>>,
+    req: Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let id = s.next_request_id();
+    let method = req.method().clone();
+    let route = req.uri().path().to_string();
+    let t0 = std::time::Instant::now();
+
+    // Отсекаем по объявленной длине до чтения тела: и memory safety, и свой
+    // машиночитаемый 413 вместо текстового от слоя ограничения.
+    if let Some(len) = req
+        .headers()
+        .get(axum::http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<usize>().ok())
+    {
+        if len > MAX_BODY_BYTES {
+            tracing::warn!(request_id = %id, method = %method, route = %route, status = 413, latency_ms = 0, content_length = len, "запрос");
+            return ApiError::TooLargeBody(len).into_response();
+        }
+    }
+
+    let mut res = next.run(req).await;
+    res.headers_mut()
+        .insert("x-request-id", id.parse().unwrap());
+    let status = res.status();
+    let latency_ms = t0.elapsed().as_millis() as u64;
+    // 5xx — проблема сервиса, 4xx — проблема клиента: по уровню фильтруется в логе.
+    if status.is_server_error() {
+        tracing::error!(request_id = %id, method = %method, route = %route, status = status.as_u16(), latency_ms, "запрос");
+    } else if status.is_client_error() {
+        tracing::warn!(request_id = %id, method = %method, route = %route, status = status.as_u16(), latency_ms, "запрос");
+    } else {
+        tracing::info!(request_id = %id, method = %method, route = %route, status = status.as_u16(), latency_ms, "запрос");
+    }
+    res
+}
+
+// --------------------------------------------------------------------------
+// Банки
+// --------------------------------------------------------------------------
+
+#[derive(serde::Serialize, ToSchema)]
+struct BankSummary {
+    key: String,
+    ready_documents: i64,
+    queued_documents: i64,
+    failed_documents: i64,
+    chunks: i64,
+    tokens: i64,
+}
+
+#[derive(serde::Serialize, ToSchema)]
+struct BankList {
+    banks: Vec<BankSummary>,
+}
+
+#[utoipa::path(get, path = "/v1/banks", responses((status = 200, body = BankList)))]
+async fn list_banks(
+    State(s): State<Arc<super::service::AppState>>,
+) -> Result<Json<BankList>, ApiError> {
+    let t = obs::start("api_list_banks");
+    let client = &mut s.client().await?;
+    let rows = client
+        .query(
+            "select b.key,
+                    count(d.*) filter (where d.status = 'ready')                  as ready_docs,
+                    count(d.*) filter (where d.status in ('pending','processing')) as queued_docs,
+                    count(d.*) filter (where d.status = 'failed')                  as failed_docs,
+                    coalesce(sum(c.tokens) filter (where d.active_generation = c.generation), 0)::bigint as tokens,
+                    count(c.*) filter (where d.active_generation = c.generation)  as chunks
+             from banks b
+             left join documents d on d.bank_id = b.id
+             left join chunks c    on c.document_id = d.id
+             group by b.key order by b.key",
+            &[],
+        )
+        .await?;
+    t.ok();
+    Ok(Json(BankList {
+        banks: rows
+            .iter()
+            .map(|r| BankSummary {
+                key: r.get("key"),
+                ready_documents: r.get("ready_docs"),
+                queued_documents: r.get("queued_docs"),
+                failed_documents: r.get("failed_docs"),
+                chunks: r.get("chunks"),
+                tokens: r.get("tokens"),
+            })
+            .collect(),
+    }))
+}
+
+/// Тело: `{ "key": "имя банка" }`. Повторный вызов с тем же ключом — не ошибка,
+/// а 200: клиенту не нужно гадать, создал он банк или нет.
+#[utoipa::path(
+    post, path = "/v1/banks",
+    request_body(content = serde_json::Value, content_type = "application/json"),
+    responses((status = 201, description = "создан"), (status = 200, description = "уже существует"))
+)]
+async fn create_bank(
+    State(s): State<Arc<super::service::AppState>>,
+    Json(body): Json<serde_json::Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let key = body
+        .get("key")
+        .and_then(|v| v.as_str())
+        .filter(|k| !k.trim().is_empty())
+        .ok_or_else(|| ApiError::BadRequest("invalid_bank_key", "нужен непустой key".into()))?
+        .to_string();
+    validate_key(&key, "key")?;
+
+    let t = obs::start("api_create_bank");
+    let client = &mut s.client().await?;
+    let row = client
+        .query_one(
+            "insert into banks (key) values ($1)
+             on conflict (key) do update set key = excluded.key
+             returning id, (xmax = 0) as created",
+            &[&key],
+        )
+        .await?;
+    t.ok();
+    let created = row.get::<_, bool>(1);
+    tracing::info!(bank = %key, id = row.get::<_, i64>(0), created, "банк");
+    Ok((
+        if created {
+            StatusCode::CREATED
+        } else {
+            StatusCode::OK
+        },
+        Json(serde_json::json!({ "key": key })),
+    ))
+}
+
+/// Статистика банка в форме §11: `pending` включает отложенные retry,
+/// `available` — то, что можно забрать прямо сейчас.
+#[derive(serde::Serialize, ToSchema)]
+struct BankStats {
+    bank: String,
+    documents: BankDocCounts,
+    active_chunks: i64,
+    active_tokens: i64,
+    oldest_pending_at: Option<String>,
+    last_processed_at: Option<String>,
+}
+
+#[derive(serde::Serialize, ToSchema)]
+struct BankDocCounts {
+    total: i64,
+    ready: i64,
+    pending: i64,
+    available: i64,
+    processing: i64,
+    failed: i64,
+}
+
+#[utoipa::path(
+    get, path = "/v1/banks/{bank}/stats",
+    params(("bank" = String, Path, description = "ключ банка")),
+    responses((status = 200, body = BankStats), (status = 404, body = ErrorBody))
+)]
+async fn bank_stats(
+    State(s): State<Arc<super::service::AppState>>,
+    Path(bank): Path<String>,
+) -> Result<Json<BankStats>, ApiError> {
+    let t = obs::start("api_bank_stats");
+    let client = &mut s.client().await?;
+    let row = client
+        .query_opt(
+            "select b.key                                                        as bank,
+                    count(d.id)                                                 as total,
+                    count(*) filter (where d.status = 'ready')                  as ready,
+                    count(*) filter (where d.status in ('pending','processing')) as pending,
+                    count(*) filter (where d.status = 'failed')                 as failed,
+                    count(*) filter (where d.status = 'processing')             as processing,
+                    count(*) filter (where d.status = 'pending'
+                                       and (d.next_attempt_at is null
+                                            or d.next_attempt_at <= now()))     as available,
+                    min(d.next_attempt_at) filter (where d.status = 'pending')  as oldest_pending_at,
+                    max(d.processed_at)                                         as last_processed_at,
+                    coalesce((select sum(c.tokens)
+                              from chunks c
+                              join documents d2 on d2.id = c.document_id
+                              where d2.bank_id = b.id
+                                and d2.active_generation = c.generation), 0)::bigint
+                                                                                as active_tokens,
+                    coalesce((select count(*)
+                              from chunks c
+                              join documents d3 on d3.id = c.document_id
+                              where d3.bank_id = b.id
+                                and d3.active_generation = c.generation), 0)::bigint
+                                                                                as active_chunks
+             from banks b
+             left join documents d on d.bank_id = b.id
+             where b.key = $1
+             -- b.id нужен подзапросам active_tokens/active_chunks; group by b.key
+             -- функциональной зависимости от PK не даёт, и PostgreSQL отказывает.
+             group by b.id, b.key",
+            &[&bank],
+        )
+        .await?;
+    t.ok();
+    let Some(row) = row else {
+        return Err(ApiError::NotFound(
+            "bank_not_found",
+            format!("банк {bank} не найден"),
+        ));
+    };
+    Ok(Json(BankStats {
+        bank,
+        documents: BankDocCounts {
+            total: row.get("total"),
+            ready: row.get("ready"),
+            pending: row.get("pending"),
+            available: row.get("available"),
+            processing: row.get("processing"),
+            failed: row.get("failed"),
+        },
+        active_chunks: row.get("active_chunks"),
+        active_tokens: row.get("active_tokens"),
+        oldest_pending_at: fmt_ts(row.get("oldest_pending_at")),
+        last_processed_at: fmt_ts(row.get("last_processed_at")),
+    }))
+}
+
+// --------------------------------------------------------------------------
+// Документы
+// --------------------------------------------------------------------------
+
+#[derive(serde::Serialize, ToSchema)]
+struct DocumentSummary {
+    bank: String,
+    key: String,
+    status: String,
+    generation: i32,
+    active_generation: Option<i32>,
+    bytes: i32,
+    attempts: i32,
+    last_error: Option<String>,
+    updated_at: Option<String>,
+}
+
+#[derive(serde::Serialize, ToSchema)]
+struct DocumentList {
+    documents: Vec<DocumentSummary>,
+}
+
+#[derive(serde::Serialize, ToSchema)]
+struct DocumentState {
+    bank: String,
+    key: String,
+    title: Option<String>,
+    status: String,
+    generation: i32,
+    active_generation: Option<i32>,
+    bytes: i32,
+    content_hash: String,
+    attempts: i32,
+    chunks: i64,
+    tokens: i64,
+    next_attempt_at: Option<String>,
+    lease_until: Option<String>,
+    last_error: Option<String>,
+    processed_at: Option<String>,
+    updated_at: Option<String>,
+    /// Исходный markdown целиком (§10): GET документа отдаёт и его.
+    markdown: String,
+}
+
+fn fmt_ts(o: Option<time::OffsetDateTime>) -> Option<String> {
+    o.and_then(|t| {
+        t.format(&time::macros::format_description!(
+            "[year]-[month]-[day]T[hour]:[minute]:[second]Z"
+        ))
+        .ok()
+    })
+}
+
+/// Ключ — непрозрачная строка, слэши внутри разрешены (§10). Запрещены только
+/// формы, которые ломают маршрутизацию и путают человека в выдаче.
+fn validate_key(v: &str, what: &str) -> Result<(), ApiError> {
+    if v.is_empty() || v.len() > MAX_KEY_BYTES {
+        return Err(ApiError::BadRequest(
+            "invalid_key",
+            format!("{what} пустой или длиннее {MAX_KEY_BYTES} байт"),
+        ));
+    }
+    if v.starts_with('/') || v.ends_with('/') || v.contains("//") {
+        return Err(ApiError::BadRequest(
+            "invalid_key",
+            format!("{what} не начинается и не заканчивается слэшем и не содержит '//'"),
+        ));
+    }
+    Ok(())
+}
+
+/// Тело — сам markdown; ключ берётся из заголовка `X-Document-Key`.
+#[utoipa::path(
+    post, path = "/v1/banks/{bank}/documents",
+    params(("bank" = String, Path)),
+    responses(
+        (status = 202, description = "принят в очередь"),
+        (status = 200, description = "тот же content_hash: очередь не тронута"),
+        (status = 422, body = ErrorBody)
+    )
+)]
+async fn post_document(
+    State(s): State<Arc<super::service::AppState>>,
+    Path(bank): Path<String>,
+    headers: HeaderMap,
+    body: String,
+) -> Result<impl IntoResponse, ApiError> {
+    let key = headers
+        .get("x-document-key")
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| {
+            ApiError::BadRequest(
+                "missing_document_key",
+                "нужен заголовок X-Document-Key".into(),
+            )
+        })?
+        .to_string();
+    ingest_document(s, bank, key, body).await
+}
+
+/// Тело — сам markdown; ключ берётся из пути.
+#[utoipa::path(
+    put, path = "/v1/banks/{bank}/documents/{key}",
+    params(("bank" = String, Path), ("key" = String, Path)),
+    responses(
+        (status = 202, description = "принят в очередь"),
+        (status = 200, description = "тот же content_hash: очередь не тронута"),
+        (status = 422, body = ErrorBody)
+    )
+)]
+async fn put_document(
+    State(s): State<Arc<super::service::AppState>>,
+    Path((bank, key)): Path<(String, String)>,
+    body: String,
+) -> Result<impl IntoResponse, ApiError> {
+    ingest_document(s, bank, key, body).await
+}
+
+/// Общая ветка POST и PUT: валидация → синхронная нарезка → постановка в очередь.
+async fn ingest_document(
+    s: Arc<super::service::AppState>,
+    bank: String,
+    key: String,
+    body: String,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let t = obs::start("api_ingest_document");
+    validate_key(&bank, "bank")?;
+    validate_key(&key, "key")?;
+
+    if body.trim().is_empty() {
+        return Err(ApiError::Unprocessable(
+            "document_empty",
+            "пустой или состоящий из пробелов markdown не индексируется".into(),
+        ));
+    }
+    // Нарезка синхронная именно затем, чтобы непригодный документ ушёл 4xx здесь,
+    // а не сгорал в очереди. Счётчик токенов уже загруженной модели.
+    let chunks = chunk::chunk_markdown(
+        &body,
+        &|v| s.count_tokens(v),
+        &|v, b| s.line_spans(v, b),
+        s.min_tokens(),
+        s.max_tokens(),
+    );
+    if chunks.is_empty() {
+        return Err(ApiError::Unprocessable(
+            "document_empty",
+            "нарезка дала ноль чанков".into(),
+        ));
+    }
+    if let Some(c) = chunks.iter().find(|c| c.tokens > s.max_tokens()) {
+        return Err(ApiError::Unprocessable(
+            "document_too_long",
+            format!(
+                "чанк на {} токенов не укладывается в лимит {} даже после разрыва",
+                c.tokens,
+                s.max_tokens()
+            ),
+        ));
+    }
+
+    let hash = format!("{:x}", Sha256::digest(body.as_bytes()));
+    let title = body
+        .lines()
+        .find(|l| l.starts_with('#'))
+        .map(|l| l.trim_start_matches('#').trim().to_string());
+    let tokens: usize = chunks.iter().map(|c| c.tokens).sum();
+
+    let client = &mut s.client().await?;
+    admission_control(client, s.max_pending_documents()).await?;
+
+    // Тот же контент уже лежит готовой ревизией — очередь не засоряем (§9 шаг 4).
+    if db::ready_hash(client, &bank, &key).await?.as_deref() == Some(hash.as_str()) {
+        tracing::info!(bank = %bank, key = %key, "no-op: тот же hash");
+        t.ok();
+        // 200, а не 202: документ не принят в очередь, ждать нечего.
+        return Ok((
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "bank": bank, "key": key, "status": "ready", "unchanged": true,
+            })),
+        ));
+    }
+
+    let dref = db::begin_document(
+        client,
+        &db::NewDocument {
+            bank: &bank,
+            key: &key,
+            markdown: &body,
+            title: title.as_deref().unwrap_or(""),
+            bytes: body.len(),
+            content_hash: &hash,
+        },
+    )
+    .await?;
+
+    tracing::info!(
+        bank = %bank,
+        key = %key,
+        document_id = dref.document_id,
+        generation = dref.generation,
+        bytes = body.len(),
+        chunks = chunks.len(),
+        tokens,
+        "документ принят в очередь"
+    );
+    t.ok();
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(serde_json::json!({
+            "bank": bank,
+            "key": key,
+            "document_id": dref.document_id,
+            "generation": dref.generation,
+            "status": "pending",
+            "unchanged": false,
+        })),
+    ))
+}
+
+/// Admission control (§13): при переполнении очереди отвечаем сразу, чтобы не
+/// копить неограниченную очередь запросов внутри процесса.
+async fn admission_control(
+    client: &mut tokio_postgres::Client,
+    limit: i64,
+) -> Result<(), ApiError> {
+    let pending: i64 = client
+        .query_one(
+            "select count(*) from documents where status in ('pending','processing')",
+            &[],
+        )
+        .await?
+        .get(0);
+    if pending >= limit {
+        return Err(ApiError::Saturated(
+            "ingest_saturated",
+            format!("в очереди {pending} документов при лимите {limit}"),
+        ));
+    }
+    Ok(())
+}
+
+#[derive(serde::Deserialize)]
+struct ListQuery {
+    status: Option<String>,
+    #[serde(default = "default_limit")]
+    limit: i64,
+}
+
+fn default_limit() -> i64 {
+    100
+}
+
+/// Диагностический список: `status=failed` нужен, чтобы найти отбракованное.
+#[utoipa::path(
+    get, path = "/v1/banks/{bank}/documents",
+    params(("bank" = String, Path), ("status" = Option<String>, Query), ("limit" = Option<i64>, Query)),
+    responses((status = 200, body = DocumentList), (status = 404, body = ErrorBody))
+)]
+async fn list_documents(
+    State(s): State<Arc<super::service::AppState>>,
+    Path(bank): Path<String>,
+    Query(q): Query<ListQuery>,
+) -> Result<Json<DocumentList>, ApiError> {
+    let limit = q.limit.clamp(1, 1000);
+    let client = &mut s.client().await?;
+    let rows = match q.status.as_deref() {
+        Some(st) => client
+            .query(
+                "select d.*, b.key as bank_key from documents d join banks b on b.id = d.bank_id
+                 where b.key = $1 and d.status = $2 order by d.id limit $3",
+                &[&bank, &st, &limit],
+            )
+            .await?,
+        None => client
+            .query(
+                "select d.*, b.key as bank_key from documents d join banks b on b.id = d.bank_id
+                 where b.key = $1 order by d.id limit $2",
+                &[&bank, &limit],
+            )
+            .await?,
+    };
+    if rows.is_empty() {
+        // Пустой список неотличим от «банков нет» — проверяем отдельно.
+        let exists: bool = client
+            .query_one(
+                "select exists(select 1 from banks where key = $1)",
+                &[&bank],
+            )
+            .await?
+            .get(0);
+        if !exists {
+            return Err(ApiError::NotFound(
+                "bank_not_found",
+                format!("банк {bank} не найден"),
+            ));
+        }
+    }
+    Ok(Json(DocumentList {
+        documents: rows.iter().map(document_summary).collect(),
+    }))
+}
+
+fn document_summary(r: &Row) -> DocumentSummary {
+    DocumentSummary {
+        bank: r.get("bank_key"),
+        key: r.get("key"),
+        status: r.get("status"),
+        generation: r.get("generation"),
+        active_generation: r.get("active_generation"),
+        bytes: r.get("bytes"),
+        attempts: r.get("attempts"),
+        last_error: r.get("last_error"),
+        updated_at: fmt_ts(r.get("updated_at")),
+    }
+}
+
+#[utoipa::path(
+    get, path = "/v1/banks/{bank}/documents/{key}",
+    params(("bank" = String, Path), ("key" = String, Path)),
+    responses((status = 200, body = DocumentState), (status = 404, body = ErrorBody))
+)]
+async fn get_document(
+    State(s): State<Arc<super::service::AppState>>,
+    Path((bank, key)): Path<(String, String)>,
+) -> Result<Json<DocumentState>, ApiError> {
+    let client = &mut s.client().await?;
+    let row = client
+        .query_opt(
+            "select d.*, b.key as bank_key,
+                    coalesce((select count(*) from chunks c
+                              where c.document_id = d.id and c.generation = d.active_generation), 0) as chunks,
+                    coalesce((select sum(c.tokens) from chunks c
+                              where c.document_id = d.id and c.generation = d.active_generation), 0)::bigint as tokens
+             from documents d join banks b on b.id = d.bank_id
+             where b.key = $1 and d.key = $2",
+            &[&bank, &key],
+        )
+        .await?;
+    let Some(row) = row else {
+        return Err(ApiError::NotFound(
+            "document_not_found",
+            format!("документ {bank}/{key} не найден"),
+        ));
+    };
+    Ok(Json(DocumentState {
+        bank: row.get("bank_key"),
+        key: row.get("key"),
+        title: row.get("title"),
+        status: row.get("status"),
+        generation: row.get("generation"),
+        active_generation: row.get("active_generation"),
+        bytes: row.get("bytes"),
+        content_hash: row.get("content_hash"),
+        attempts: row.get("attempts"),
+        chunks: row.get("chunks"),
+        tokens: row.get("tokens"),
+        next_attempt_at: fmt_ts(row.get("next_attempt_at")),
+        lease_until: fmt_ts(row.get("lease_until")),
+        last_error: row.get("last_error"),
+        processed_at: fmt_ts(row.get("processed_at")),
+        updated_at: fmt_ts(row.get("updated_at")),
+        markdown: row.get("markdown"),
+    }))
+}
+
+#[utoipa::path(
+    delete, path = "/v1/banks/{bank}/documents/{key}",
+    params(("bank" = String, Path), ("key" = String, Path)),
+    responses((status = 204, description = "удалён"), (status = 404, body = ErrorBody))
+)]
+async fn delete_document(
+    State(s): State<Arc<super::service::AppState>>,
+    Path((bank, key)): Path<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    let client = &mut s.client().await?;
+    if db::delete_document(client, &bank, &key).await? {
+        tracing::info!(bank = %bank, key = %key, "документ удалён");
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::NotFound(
+            "document_not_found",
+            format!("документ {bank}/{key} не найден"),
+        ))
+    }
+}
+
+/// `GET /v1/status` — форма из §11. Очередь считается SQL-запросом к
+/// PostgreSQL, а не in-memory счётчиком.
+#[derive(serde::Serialize, ToSchema)]
+struct ServiceStatus {
+    version: String,
+    state: String,
+    uptime_secs: u64,
+    ready: bool,
+    cpu_threads: usize,
+    embed_batch_size: usize,
+    document_concurrency: usize,
+    inference_concurrency: usize,
+    model: ModelState,
+    db_pool: DbPoolStatus,
+    inference_queue: InferenceQueueStatus,
+    postgres_queue: PostgresQueueStatus,
+}
+
+#[derive(serde::Serialize, ToSchema)]
+struct ModelState {
+    /// `loading | loaded | unloaded | failed` (§11).
+    state: String,
+    last_used_at: Option<String>,
+    loads_total: u64,
+    unloads_total: u64,
+}
+
+#[derive(serde::Serialize, ToSchema)]
+struct DbPoolStatus {
+    in_use: usize,
+    idle: usize,
+    max: usize,
+}
+
+#[derive(serde::Serialize, ToSchema)]
+struct InferenceQueueStatus {
+    depth: u64,
+    oldest_wait_ms: u64,
+}
+
+#[derive(serde::Serialize, ToSchema)]
+struct PostgresQueueStatus {
+    /// Ожидает обработки, включая отложенные retry.
+    pending: i64,
+    /// Можно забрать прямо сейчас.
+    available: i64,
+    processing: i64,
+    failed: i64,
+    oldest_pending_at: Option<String>,
+}
+
+#[utoipa::path(get, path = "/v1/status", responses((status = 200, body = ServiceStatus)))]
+async fn status(
+    State(s): State<Arc<super::service::AppState>>,
+) -> Result<Json<ServiceStatus>, ApiError> {
+    let t = obs::start("api_status");
+    let client = &mut s.client().await?;
+    let row = client
+        .query_one(
+            "select count(*) filter (where d.status in ('pending','processing')) as pending,
+                    count(*) filter (where d.status = 'failed')                  as failed,
+                    count(*) filter (where d.status = 'processing')              as processing,
+                    count(*) filter (where d.status = 'pending'
+                                       and (d.next_attempt_at is null
+                                            or d.next_attempt_at <= now()))     as available,
+                    min(d.next_attempt_at) filter (where d.status = 'pending')   as oldest_pending_at
+             from documents d",
+            &[],
+        )
+        .await?;
+    let pool = s.db.status();
+    let infer = &s.infer;
+    let model_state = if infer.model_loaded() {
+        "loaded"
+    } else {
+        "unloaded"
+    };
+    t.ok();
+    Ok(Json(ServiceStatus {
+        version: env!("CARGO_PKG_VERSION").into(),
+        state: if s.is_ready() { "ready" } else { "starting" }.into(),
+        uptime_secs: s.uptime_secs(),
+        ready: s.is_ready(),
+        cpu_threads: s.cpu_threads(),
+        embed_batch_size: s.embed_batch_size(),
+        document_concurrency: 1,
+        inference_concurrency: 1,
+        model: ModelState {
+            state: model_state.into(),
+            last_used_at: infer.last_used_epoch_ms().map(fmt_epoch_ms),
+            loads_total: infer.loads_total(),
+            unloads_total: infer.unloads_total(),
+        },
+        db_pool: DbPoolStatus {
+            in_use: pool.size.saturating_sub(pool.available),
+            idle: pool.available,
+            max: pool.max_size,
+        },
+        inference_queue: InferenceQueueStatus {
+            depth: infer.queue_depth(),
+            oldest_wait_ms: infer.oldest_wait_ms(),
+        },
+        postgres_queue: PostgresQueueStatus {
+            pending: row.get("pending"),
+            available: row.get("available"),
+            processing: row.get("processing"),
+            failed: row.get("failed"),
+            oldest_pending_at: fmt_ts(row.get("oldest_pending_at")),
+        },
+    }))
+}
+
+/// Метка Epoch в milliseconds → тот же формат, что у полей времени из БД.
+fn fmt_epoch_ms(ms: u64) -> String {
+    match time::OffsetDateTime::from_unix_timestamp((ms / 1000) as i64) {
+        Ok(d) => fmt_ts(Some(d)).unwrap_or_else(|| ms.to_string()),
+        Err(_) => ms.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_reject_path_shapes_but_allow_slashes() {
+        assert!(validate_key("a/b/c.md", "key").is_ok());
+        assert!(validate_key("bank/deep/a/b.md", "key").is_ok());
+        assert!(validate_key("/abs", "key").is_err());
+        assert!(validate_key("a//b", "key").is_err());
+        assert!(validate_key("a/", "key").is_err());
+        assert!(validate_key("", "key").is_err());
+        assert!(validate_key(&"x".repeat(MAX_KEY_BYTES + 1), "key").is_err());
+    }
+
+    #[test]
+    fn error_body_is_machine_readable() {
+        let res = ApiError::Saturated("ingest_saturated", "очередь полна".into()).into_response();
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(res.headers().contains_key("retry-after"));
+    }
+}
+// --------------------------------------------------------------------------
+// Поиск
+// --------------------------------------------------------------------------
+
+/// Максимумquery из §12: 16 KiB и 256 токенов BGE-M3.
+const MAX_QUERY_BYTES: usize = 16 * 1024;
+const MAX_QUERY_TOKENS: usize = 256;
+const DEFAULT_SEARCH_LIMIT: i64 = 8;
+const MAX_SEARCH_LIMIT: i64 = 50;
+const DEFAULT_MAX_TOKENS: i64 = 5000;
+const MAX_SEARCH_TOKENS: i64 = 20000;
+
+#[derive(serde::Deserialize)]
+struct SearchRequest {
+    query: String,
+    #[serde(default)]
+    limit: Option<i64>,
+    #[serde(default)]
+    max_tokens: Option<i64>,
+}
+
+#[derive(serde::Serialize, ToSchema)]
+struct SearchResponse {
+    bank: String,
+    query: String,
+    /// Сколько токенов заняли возвращённые чанки.
+    returned_tokens: i64,
+    /// Был ли результат ограничен бюджетом `max_tokens`.
+    truncated: bool,
+    items: Vec<SearchItem>,
+}
+
+#[derive(serde::Serialize, ToSchema)]
+struct SearchItem {
+    chunk_id: i64,
+    document_key: String,
+    generation: i32,
+    chunk_no: i32,
+    heading_path: String,
+    /// Полный Markdown чанка, не snippet (§10).
+    markdown: String,
+    tokens: i32,
+}
+
+#[utoipa::path(
+    post, path = "/v1/banks/{bank}/search",
+    params(("bank" = String, Path, description = "ключ банка; cross-bank поиска нет")),
+    request_body(content = serde_json::Value, description = "{query, limit?, max_tokens?}"),
+    responses(
+        (status = 200, body = SearchResponse),
+        (status = 400, body = ErrorBody, description = "query пуст или превышены limits"),
+        (status = 404, body = ErrorBody),
+        (status = 503, body = ErrorBody, description = "inference_saturated")
+    )
+)]
+async fn search(
+    State(s): State<Arc<super::service::AppState>>,
+    Path(bank): Path<String>,
+    Json(req): Json<SearchRequest>,
+) -> Result<Json<SearchResponse>, ApiError> {
+    let t = obs::start("api_search");
+    validate_key(&bank, "bank")?;
+
+    // Валидация до всякой работы: длинный query не должен доходить до модели.
+    if req.query.trim().is_empty() {
+        return Err(ApiError::Unprocessable(
+            "query_empty",
+            "пустой запрос не ищет".into(),
+        ));
+    }
+    if req.query.len() > MAX_QUERY_BYTES {
+        return Err(ApiError::BadRequest(
+            "query_too_long",
+            format!("запрос длинше {} байт", MAX_QUERY_BYTES),
+        ));
+    }
+    let q_tokens = s.count_tokens(&req.query);
+    if q_tokens > MAX_QUERY_TOKENS {
+        return Err(ApiError::BadRequest(
+            "query_too_many_tokens",
+            format!("запрос на {q_tokens} токенов при лимите {MAX_QUERY_TOKENS}"),
+        ));
+    }
+    // В параметре у функции integer = int4, поэтому ужимаем до i32.
+    let limit = req
+        .limit
+        .unwrap_or(DEFAULT_SEARCH_LIMIT)
+        .clamp(1, MAX_SEARCH_LIMIT) as i32;
+    let budget = req
+        .max_tokens
+        .unwrap_or(DEFAULT_MAX_TOKENS)
+        .clamp(1, MAX_SEARCH_TOKENS);
+
+    // Очередь inference ограничена: при переполнении отдаём 503 сразу, а не ждём
+    // внутри запроса (§13).
+    let rx = match s.infer.try_encode(vec![req.query.clone()]) {
+        Ok(rx) => rx,
+        Err(e) => {
+            t.fail(&e.into());
+            return Err(ApiError::Saturated(
+                "inference_saturated",
+                "очередь inference заполнена, поиск отложен".into(),
+            ));
+        }
+    };
+    let qvec = rx
+        .await
+        .map_err(|_| ApiError::Internal(anyhow::anyhow!("inference executor остановлен")))?
+        .map_err(|e| ApiError::Internal(anyhow::anyhow!("encode запроса: {e:#}")))?
+        .remove(0);
+
+    let client = &mut s.client().await?;
+    // Сигнатура: (bank, query, vector, limit, rrf_k, candidates).
+    let rows = client
+        .query(
+            "select chunk_id, chunk_no, document_key, generation, heading_path, tokens, markdown
+             from hybrid_search($1, $2, $3::text::vector, $4, 60, 50)",
+            &[&bank, &req.query, &crate::db::vector_literal(&qvec), &limit],
+        )
+        .await?;
+
+    // Бюджет тратится жадно по rank (§10): хвост отбрасывается. Чанк, который сам
+    // не помещается в бюджет, всё равно возвращается один — пустой ответ хуже
+    // усечённого.
+    let mut items: Vec<SearchItem> = Vec::with_capacity(rows.len());
+    let mut used: i64 = 0;
+    for r in rows.iter() {
+        let tokens: i32 = r.get(5);
+        // Первый чанк добавляется всегда, остальные — пока влезает в бюджет.
+        if !items.is_empty() && used + tokens as i64 > budget {
+            break;
+        }
+        used += tokens as i64;
+        items.push(SearchItem {
+            chunk_id: r.get(0),
+            document_key: r.get(2),
+            generation: r.get(3),
+            chunk_no: r.get(1),
+            heading_path: r.get(4),
+            markdown: r.get(6),
+            tokens,
+        });
+    }
+    // Результат ограничен бюджетом, если бюджет был превышен одним чанком или
+    // хвост выдачи отброшен.
+    let truncated = used > budget || items.len() < rows.len();
+
+    let ms = t.ok();
+    tracing::info!(
+        bank = %bank,
+        query_tokens = q_tokens,
+        limit,
+        budget,
+        returned = items.len(),
+        returned_tokens = used,
+        truncated,
+        latency_ms = ms,
+        "поиск выполнен"
+    );
+    Ok(Json(SearchResponse {
+        bank,
+        query: req.query,
+        returned_tokens: used,
+        truncated,
+        items,
+    }))
+}

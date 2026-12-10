@@ -1,0 +1,50 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  # Тот же контейнер, что и локально: см. compose.test.yaml.
+  MNEMO_TEST_DATABASE_URL: postgres://mnemo:mnemo@127.0.0.1:55432/mnemo_test
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      pg:
+        image: pgvector/pgvector:pg18
+        env:
+          POSTGRES_USER: mnemo
+          POSTGRES_PASSWORD: mnemo
+          POSTGRES_DB: mnemo_test
+        ports:
+          - 55432:5432
+        # Готовность ждём сами: service-контейнер стартует быстрее, чем
+        # PostgreSQL принимает соединения.
+        options: >-
+          --health-cmd "pg_isready -U mnemo -d mnemo_test"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 20
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: fmt
+        run: cargo fmt --check
+
+      - name: clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      # Юнит-тесты не требуют ни модели, ни сети: веса BGE-M3 в CI не качаются.
+      # Inference подменяется детерминированным двойником (src/testing.rs).
+      - name: test
+        run: cargo test

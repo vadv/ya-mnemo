@@ -1,0 +1,670 @@
+//! Приёмочные тесты §15 architecture.md против реального PostgreSQL.
+//!
+//! `e2e` гоняет один сквозной сценарий «загрузил → нашёл». Здесь проверяются
+//! отдельные инварианты, которые в бою ломаются молча: миграции, конкурентный
+//! claim, протухший lease, fencing, исчерпание попыток, изоляция банков,
+//! видимость по `active_generation`, отказы на границах.
+//!
+//! Inference — двойник ([`Fake`]): качество BGE-M3 это продуктовая метрика,
+//! приёмочный тест его не измеряет. Все тесты сериализованы через
+//! [`db_lock`], потому что база у них одна.
+
+#![cfg(test)]
+
+use axum::http::StatusCode;
+use std::sync::Arc;
+use std::time::Duration;
+use tower::ServiceExt as _;
+
+use crate::testing::{
+    boot_with, db_lock, delete_doc, get_json, post_json, test_database_url, upload, wait_ready,
+    Fake,
+};
+
+/// Тестовая база или тихий пропуск: `cargo test` не требует PostgreSQL.
+macro_rules! db {
+    () => {
+        match test_database_url() {
+            Some(u) => u,
+            None => {
+                eprintln!("MNEMO_TEST_DATABASE_URL не задан — тест пропущен");
+                return;
+            }
+        }
+    };
+}
+
+/// Состояние сервиса плюс роутер: тест дёргает HTTP, а не внутренний API.
+async fn boot(url: String) -> (Arc<crate::service::AppState>, axum::Router) {
+    let state = boot_with(&url, Arc::new(Fake::new()), 1000)
+        .await
+        .expect("подъём сервиса");
+    let app = crate::api::router(state.clone());
+    (state, app)
+}
+
+/// Скалярный запрос к тестовой базе — проверки инвариантов в SQL.
+async fn sql_i64(state: &crate::service::AppState, sql: &str) -> i64 {
+    let client = state.client().await.expect("соединение");
+    client
+        .query_one(sql, &[])
+        .await
+        .unwrap_or_else(|e| panic!("запрос «{sql}»: {e:#}"))
+        .try_get::<_, i64>(0)
+        .expect("bigint")
+}
+
+/// Ждёт условия в базе с таймаутом: воркер асинхронный, а тест не должен
+/// ни спать наугад, ни падать от гонки.
+async fn wait_for(
+    state: &crate::service::AppState,
+    timeout: Duration,
+    what: &str,
+    sql: &str,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if sql_i64(state, sql).await > 0 {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            eprintln!("таймаут: {what}");
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+// ── Миграции ────────────────────────────────────────────────────────────────
+
+/// Повторный apply ничего не меняет: startup происходит чаще, чем миграции.
+#[tokio::test]
+async fn applying_migrations_twice_is_a_noop() {
+    let url = db!();
+    let _guard = db_lock().await;
+
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("sql/migrations");
+    let mut client = crate::migrate::connect_raw(&url).await.expect("соединение");
+    crate::migrate::apply(&mut client, &dir)
+        .await
+        .expect("первый apply");
+    let second = crate::migrate::apply(&mut client, &dir)
+        .await
+        .expect("второй apply");
+    assert!(
+        second.is_empty(),
+        "повторный apply заявил новые миграции: {second:?}"
+    );
+}
+
+/// База новее бинаря — отказ стартовать, а не работа на неизвестной схеме.
+#[tokio::test]
+async fn database_newer_than_binary_is_rejected() {
+    let url = db!();
+    let _guard = db_lock().await;
+
+    // Временный каталог: настоящие миграции плюс «будущая» 9999. Без настоящих
+    // сработала бы защита от downgrade раньше, и проверка была бы не та.
+    let tmp = std::env::temp_dir().join(format!("mnemo-future-{}", std::process::id()));
+    let real = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("sql/migrations");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    for f in std::fs::read_dir(&real).unwrap() {
+        let path = f.unwrap().path();
+        std::fs::copy(&path, tmp.join(path.file_name().unwrap())).unwrap();
+    }
+    std::fs::write(tmp.join("9999_future.sql"), "select 1;\n").unwrap();
+
+    let mut client = crate::migrate::connect_raw(&url).await.expect("соединение");
+    crate::migrate::apply(&mut client, &tmp)
+        .await
+        .expect("будущая миграция применена");
+    let err = crate::migrate::apply(&mut client, &real)
+        .await
+        .expect_err("старая схема не должна стартовать");
+    assert!(
+        format!("{err:#}").contains("БД новее бинаря"),
+        "отказ не объясняет причину: {err:#}"
+    );
+
+    // Откатываемся, чтобы следующий тест не остался на чужой схеме.
+    client
+        .execute("delete from schema_migrations where version = 9999", &[])
+        .await
+        .expect("запись о будущей миграции удалена");
+    drop(client);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+// ── Очередь и воркер ────────────────────────────────────────────────────────
+
+/// Два claim-клиента не забирают один документ: два процесса сервиса на одной
+/// базе — штатная ситуация, а не гонка на удачу.
+#[tokio::test]
+async fn two_claim_clients_never_take_the_same_document() {
+    let url = db!();
+    let _guard = db_lock().await;
+    let (state, app) = boot(url).await;
+
+    for i in 0..4 {
+        upload(
+            &app,
+            "conc",
+            &format!("doc{i}.md"),
+            &format!("# Документ {i}\n\nТекст документа {i} для очереди.\n"),
+        )
+        .await;
+    }
+
+    let a = {
+        let s = state.clone();
+        tokio::spawn(async move { crate::worker::claim_once(&s).await })
+    };
+    let b = {
+        let s = state.clone();
+        tokio::spawn(async move { crate::worker::claim_once(&s).await })
+    };
+    let (a, b) = tokio::join!(a, b);
+    // Полная цепочка ошибки: без неё «claim: выборка кандидатов» бесполезна.
+    let unwrap = |r: Result<anyhow::Result<_>, _>| match r {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => panic!("claim не выполнился: {e:#}"),
+        Err(e) => panic!("задача воркера упала: {e}"),
+    };
+    let (a, b) = (unwrap(a), unwrap(b));
+
+    if let (Some(x), Some(y)) = (a, b) {
+        assert_ne!(
+            x.0, y.0,
+            "оба воркера забрали документ {}: {:?} и {:?}",
+            x.0, x, y
+        );
+    }
+}
+
+/// Протухший lease — воркер-зомби умер, документ должен вернуться в очередь.
+#[tokio::test]
+async fn expired_lease_returns_document_to_the_queue() {
+    let url = db!();
+    let _guard = db_lock().await;
+    let (state, app) = boot(url).await;
+
+    upload(
+        &app,
+        "lease",
+        "zombie.md",
+        "# Зомби\n\nДокумент с протухшим lease.\n",
+    )
+    .await;
+    wait_ready(&state, "lease", "zombie.md", Duration::from_secs(20))
+        .await
+        .expect("документ дошёл до ready");
+
+    // Имитация смерти воркера: статус processing, lease в прошлом.
+    let client = state.client().await.expect("соединение");
+    client
+        .execute(
+            "update documents set status = 'processing', lease_until = now() - interval '1 s', \
+             claim_id = null, next_attempt_at = now() \
+              where id = (select d.id from documents d join banks b on b.id = d.bank_id \
+                                         where b.key = 'lease' and d.key = 'zombie.md')",
+            &[],
+        )
+        .await
+        .expect("имитация зомби");
+
+    // Перезабирает именно воркер: чужой lease сам по себе ничего не чинит.
+    let got = crate::worker::claim_once(&state)
+        .await
+        .expect("claim не упал");
+    assert!(got.is_some(), "протухший lease не был перезабран");
+    let status = sql_i64(
+        &state,
+        "select count(*) from documents d join banks b on b.id = d.bank_id \
+         where b.key = 'lease' and d.status = 'processing'",
+    )
+    .await;
+    assert_eq!(status, 1, "перезабранный документ должен быть в processing");
+}
+
+/// Исчерпание попыток → `failed` с `last_error`, а не бесконечный `pending`.
+///
+/// Attempts выставляются напрямую: ждать четыре retry-задержки в тесте
+/// нельзя, а ветку «последняя попытка» надо проверить.
+#[tokio::test]
+async fn document_fails_after_max_attempts_and_keeps_last_error() {
+    let url = db!();
+    let _guard = db_lock().await;
+    // Двойник, который падает на конкретном маркере: retry-путь проверяется
+    // без поломки production-поведения для остальных документов.
+    let state = boot_with(&url, Arc::new(FailingFake), 1000)
+        .await
+        .expect("подъём сервиса");
+    let app = crate::api::router(state.clone());
+
+    upload(
+        &app,
+        "attempts",
+        "boom.md",
+        "# Падение\n\nMARKER_FAIL этот текст не переварится.\n",
+    )
+    .await;
+
+    // Осталась одна попытка и она уже доступна воркеру.
+    let client = state.client().await.expect("соединение");
+    client
+        .execute(
+            "update documents set attempts = $1::int - 1, next_attempt_at = now()
+              where id = (select d.id from documents d join banks b on b.id = d.bank_id \
+                          where b.key = 'attempts' and d.key = 'boom.md')",
+            &[&crate::worker::MAX_ATTEMPTS],
+        )
+        .await
+        .expect("attempts выставлены");
+
+    if !wait_for(
+        &state,
+        Duration::from_secs(30),
+        "документ не дошёл до failed",
+        "select count(*) from documents d join banks b on b.id = d.bank_id \
+         where b.key = 'attempts' and d.status = 'failed'",
+    )
+    .await
+    {
+        // Без состояния строки этот отказ необъясним.
+        let client = state.client().await.expect("соединение");
+        let row = client
+            .query_one(
+                "select status, attempts, next_attempt_at::text, last_error from documents d \
+                   join banks b on b.id = d.bank_id \
+                  where b.key = 'attempts' and d.key = 'boom.md'",
+                &[],
+            )
+            .await
+            .expect("документ есть");
+        panic!(
+            "документ не дошёл до failed: status={}, attempts={}, next_attempt_at={}, last_error={:?}",
+            row.get::<_, String>(0),
+            row.get::<_, i32>(1),
+            row.get::<_, String>(2),
+            row.get::<_, Option<String>>(3)
+        );
+    }
+
+    let (attempts, last_error) = {
+        let client = state.client().await.expect("соединение");
+        let row = client
+            .query_one(
+                "select attempts, last_error from documents d join banks b on b.id = d.bank_id \
+                 where b.key = 'attempts' and d.key = 'boom.md'",
+                &[],
+            )
+            .await
+            .expect("документ есть");
+        (row.get::<_, i32>(0), row.get::<_, Option<String>>(1))
+    };
+    assert_eq!(
+        attempts,
+        crate::worker::MAX_ATTEMPTS,
+        "failed не на последней попытке"
+    );
+    let err = last_error.unwrap_or_default();
+    assert!(
+        err.contains("MARKER_FAIL"),
+        "last_error не объясняет причину: {err:?}"
+    );
+}
+
+// ── Поиск ───────────────────────────────────────────────────────────────────
+
+/// Удаление документа убирает его из выдачи немедленно.
+#[tokio::test]
+async fn delete_removes_document_from_search_at_once() {
+    let url = db!();
+    let _guard = db_lock().await;
+    let (state, app) = boot(url).await;
+
+    upload(
+        &app,
+        "gone",
+        "temp.md",
+        "# Временный\n\nРедкая_фразировка для проверки удаления из индекса.\n",
+    )
+    .await;
+    wait_ready(&state, "gone", "temp.md", Duration::from_secs(20))
+        .await
+        .expect("документ готов");
+
+    let (status, body) = post_json(
+        &app,
+        "/v1/banks/gone/search",
+        r#"{"query":"Редкая фразировка"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body.contains("temp.md"),
+        "документ не найден до удаления: {body}"
+    );
+
+    assert_eq!(
+        delete_doc(&app, "gone", "temp.md").await,
+        StatusCode::NO_CONTENT
+    );
+
+    let (status, body) = post_json(
+        &app,
+        "/v1/banks/gone/search",
+        r#"{"query":"Редкая фразировка"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        !body.contains("temp.md"),
+        "удалённый документ остался в выдаче: {body}"
+    );
+}
+
+/// Видимость определяется `active_generation`: пока новая ревизия не готова,
+/// поиск отдаёт предыдущую, а не пустоту.
+#[tokio::test]
+async fn search_reads_only_the_active_generation() {
+    let url = db!();
+    let _guard = db_lock().await;
+    let (state, app) = boot(url).await;
+
+    upload(
+        &app,
+        "rev",
+        "doc.md",
+        "# Ревизия один\n\nПервая_версия текста документа для проверки видимости.\n",
+    )
+    .await;
+    wait_ready(&state, "rev", "doc.md", Duration::from_secs(20))
+        .await
+        .expect("первая ревизия готова");
+
+    // Вторая ревизия в состоянии «переваривается»: чанки генерации 2 уже есть,
+    // active_generation всё ещё 1 — выдача обязана остаться первой ревизией.
+    let client = state.client().await.expect("соединение");
+    client
+        .execute(
+            "update documents set generation = 2, status = 'pending'
+              where id = (select d.id from documents d join banks b on b.id = d.bank_id \
+                          where b.key = 'rev' and d.key = 'doc.md')",
+            &[],
+        )
+        .await
+        .expect("ревизия выставляется в pending");
+
+    let active = sql_i64(
+        &state,
+        "select d.active_generation::bigint from documents d join banks b on b.id = d.bank_id \
+         where b.key = 'rev' and d.key = 'doc.md'",
+    )
+    .await;
+    assert_eq!(active, 1, "активной осталась не первая ревизия");
+
+    let (status, body) = post_json(
+        &app,
+        "/v1/banks/rev/search",
+        r#"{"query":"Первая версия текста"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body.contains("\"generation\":1"),
+        "в выдаче не первая ревизия: {body}"
+    );
+}
+
+/// Поиск не видит чужие банки: банк — граница контекста для агента.
+#[tokio::test]
+async fn search_is_isolated_per_bank() {
+    let url = db!();
+    let _guard = db_lock().await;
+    let (state, app) = boot(url).await;
+
+    upload(
+        &app,
+        "iso-a",
+        "a.md",
+        "# Банк А\n\nФраза_из_банков_А для проверки изоляции выдачи.\n",
+    )
+    .await;
+    wait_ready(&state, "iso-a", "a.md", Duration::from_secs(20))
+        .await
+        .expect("документ готов");
+
+    let (status, own) = post_json(
+        &app,
+        "/v1/banks/iso-a/search",
+        r#"{"query":"фраза из банков А"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{own}");
+    assert!(own.contains("a.md"), "свой банк не отдал документ: {own}");
+
+    let (status, other) = post_json(
+        &app,
+        "/v1/banks/iso-b/search",
+        r#"{"query":"фраза из банков А"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{other}");
+    assert!(
+        !other.contains("a.md"),
+        "выдача банка A просочилась в B: {other}"
+    );
+}
+
+/// Бюджет `max_tokens` обрезает ответ и говорит об этом.
+#[tokio::test]
+async fn token_budget_truncates_and_says_so() {
+    let url = db!();
+    let _guard = db_lock().await;
+    let (state, app) = boot(url).await;
+
+    for i in 0..3 {
+        upload(
+            &app,
+            "budget",
+            &format!("doc{i}.md"),
+            &format!("# Раздел {i}\n\nПлюс_много_общего_текста для нарезки на чанки номер {i}.\n"),
+        )
+        .await;
+    }
+    for i in 0..3 {
+        wait_ready(
+            &state,
+            "budget",
+            &format!("doc{i}.md"),
+            Duration::from_secs(20),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("чанк doc{i} не дошёл до ready"));
+    }
+
+    let (_, full) = post_json(
+        &app,
+        "/v1/banks/budget/search",
+        r#"{"query":"Плюс много общего текста","limit":10}"#,
+    )
+    .await;
+    let (status, tight) = post_json(
+        &app,
+        "/v1/banks/budget/search",
+        r#"{"query":"Плюс много общего текста","limit":10,"max_tokens":1}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{tight}");
+    assert!(
+        tight.contains("\"truncated\":true"),
+        "бюджет в 1 токен должен пометить ответ обрезанным: {tight}"
+    );
+    assert!(
+        !full.contains("\"truncated\":true"),
+        "полный ответ помечен обрезанным: {full}"
+    );
+}
+
+// ── Приём и отказы ──────────────────────────────────────────────────────────
+
+/// Тело больше лимита — 413, причём до чтения тела.
+#[tokio::test]
+async fn oversized_body_is_rejected_with_413() {
+    let url = db!();
+    let _guard = db_lock().await;
+    let (_state, app) = boot(url).await;
+
+    let req = axum::http::Request::builder()
+        .method("PUT")
+        .uri("/v1/banks/big/documents/big.md")
+        .header("content-type", "text/markdown")
+        .body(axum::body::Body::from(
+            "x".repeat(crate::api::MAX_BODY_BYTES + 1),
+        ))
+        .unwrap();
+    assert_eq!(
+        app.oneshot(req).await.unwrap().status(),
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+}
+
+/// Admission control: переполненная очередь ingest — 503 с `retryable: true`.
+#[tokio::test]
+async fn ingest_admission_control_returns_retryable_503() {
+    let url = db!();
+    let _guard = db_lock().await;
+    // Лимит в один документ: воркер не запущен, поэтому очередь остаётся занятой.
+    let state = boot_with(&url, Arc::new(Fake::new()), 1)
+        .await
+        .expect("подъём сервиса");
+    let app = crate::api::router(state.clone());
+
+    let first = upload(
+        &app,
+        "adm",
+        "first.md",
+        "# Первый\n\nДокумент, который держит очередь занятой.\n",
+    )
+    .await;
+    assert_eq!(first, StatusCode::ACCEPTED);
+
+    let req = axum::http::Request::builder()
+        .method("PUT")
+        .uri("/v1/banks/adm/documents/second.md")
+        .header("content-type", "text/markdown")
+        .body(axum::body::Body::from("# Второй\n\nВторой документ.\n"))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body = String::from_utf8_lossy(&bytes).to_string();
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(body.contains("ingest_saturated"), "{body}");
+    assert!(body.contains("\"retryable\":true"), "{body}");
+}
+
+/// Все эндпоинты отвечают без 500. Дёшево и ловит ровно тот класс ошибок,
+/// который иначе находит пользователь: SQL с ungrouped column в `/stats`,
+/// например.
+#[tokio::test]
+async fn every_endpoint_answers_without_500() {
+    let url = db!();
+    let _guard = db_lock().await;
+    let (state, app) = boot(url).await;
+
+    upload(
+        &app,
+        "ep",
+        "doc.md",
+        "# Точка\n\nДокумент для обхода эндпоинтов.\n",
+    )
+    .await;
+    wait_ready(&state, "ep", "doc.md", Duration::from_secs(20))
+        .await
+        .expect("документ готов");
+
+    let uris = [
+        "/health/live",
+        "/health/ready",
+        "/v1/status",
+        "/openapi.json",
+        "/v1/banks",
+        "/v1/banks/ep/stats",
+        "/v1/banks/ep/documents",
+        "/v1/banks/ep/documents/doc.md",
+        "/v1/banks/нет-такого/stats",
+        "/v1/banks/ep/documents/нет.md",
+    ];
+    for uri in uris {
+        let (status, body) = get_json(&app, uri).await;
+        assert_ne!(
+            status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{uri} вернул 500: {body}"
+        );
+    }
+
+    let (status, body) = post_json(&app, "/v1/banks/ep/search", r#"{"query":"документ"}"#).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// Ошибки машиночитаемые: `code`, `message` и `retryable` есть всегда.
+#[tokio::test]
+async fn errors_are_machine_readable() {
+    let url = db!();
+    let _guard = db_lock().await;
+    let (_state, app) = boot(url).await;
+
+    let (status, body) = get_json(&app, "/v1/banks/ep/documents/нет.md").await;
+    assert!(status.is_client_error(), "404 ожидался, получен {status}");
+    assert!(body.contains("\"code\":\"document_not_found\""), "{body}");
+    assert!(body.contains("\"retryable\":false"), "{body}");
+
+    let (status, body) = get_json(&app, "/v1/banks/ep/search").await;
+    assert_eq!(
+        status,
+        StatusCode::METHOD_NOT_ALLOWED,
+        "GET на search: {body}"
+    );
+}
+
+// ── двойник ─────────────────────────────────────────────────────────────────
+
+/// Двойник, который падает на конкретном маркере: нужен, чтобы проверить retry
+/// и переход в `failed`, не меняя поведение для остального текста.
+struct FailingFake;
+
+impl crate::infer::Embedder for FailingFake {
+    fn dim(&self) -> usize {
+        crate::testing::DIM
+    }
+
+    fn encode(&self, texts: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
+        if texts.iter().any(|t| t.contains("MARKER_FAIL")) {
+            anyhow::bail!("MARKER_FAIL: эмбеддинг намеренно не удался");
+        }
+        let fake = Fake::new();
+        Ok(texts.iter().map(|t| fake.vector(t)).collect())
+    }
+
+    fn count(&self, text: &str) -> usize {
+        Fake::new().count(text)
+    }
+
+    fn spans(&self, text: &str, budget: usize) -> Vec<std::ops::Range<usize>> {
+        Fake::new().spans(text, budget)
+    }
+
+    fn load(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn unload(&self) {
+        // Выгрузка не нужна: TTL в приёмочных тестах ноль.
+    }
+}

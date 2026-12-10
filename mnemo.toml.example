@@ -1,0 +1,11 @@
+# Обязательные.
+database_url = "postgres://mnemo@127.0.0.1:5432/mnemo"   # или MNEMO_DATABASE_URL в окружении
+model_dir = "/var/lib/mnemo/models/bge-m3"
+cpu_threads = 8            # 1..=256, по CPU quota процесса, не по числу logical CPUs
+
+# Необязательные — значения по умолчанию из §4 architecture.md.
+http_addr = "127.0.0.1:8090"
+db_max_connections = 10
+model_idle_ttl_secs = 0     # 0 = не выгружать (по умолчанию): drop весов не возвращает память ОС
+embed_batch_size = 8
+max_pending_documents = 1000
