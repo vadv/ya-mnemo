@@ -17,6 +17,10 @@ pub enum ApiError {
     Unprocessable(&'static str, String),
     /// 404 — банк или документ не найден.
     NotFound(&'static str, String),
+    /// 401 — нет ключа, ключ мусорный или отозван.
+    Unauthorized(&'static str, String),
+    /// 403 — ключ правильный, но операция не его: админ против банковского.
+    Forbidden(&'static str, String),
     /// 503 — что-то переполнено. Код различает источник: приём документов,
     /// очередь inference или пул соединений — монитору нужно different treatment.
     Saturated(&'static str, String),
@@ -42,6 +46,8 @@ impl ApiError {
                 (StatusCode::UNPROCESSABLE_ENTITY, c, m.clone(), false, None)
             }
             ApiError::NotFound(c, m) => (StatusCode::NOT_FOUND, c, m.clone(), false, None),
+            ApiError::Unauthorized(c, m) => (StatusCode::UNAUTHORIZED, c, m.clone(), false, None),
+            ApiError::Forbidden(c, m) => (StatusCode::FORBIDDEN, c, m.clone(), false, None),
             ApiError::Saturated(code, m) => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 code,

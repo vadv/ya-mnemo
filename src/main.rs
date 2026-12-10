@@ -1,5 +1,6 @@
 mod acceptance;
 mod api;
+mod auth;
 mod chunk;
 mod config;
 mod db;
@@ -58,6 +59,7 @@ async fn main() -> anyhow::Result<()> {
         "ingest" => ingest(&o).await,
         "search" => search_cmd(&o).await,
         "eval" => eval(&o).await,
+        "admin" => admin_cmd(&o).await,
         _ => {
             eprintln!(
                 "использование:\n  \
@@ -69,7 +71,10 @@ async fn main() -> anyhow::Result<()> {
                 mnemo serve --config FILE        HTTP-сервис (document worker + поиск)\n  \
                  mnemo ingest --corpus DIR       загрузить корпус в базу\n  \
                  mnemo search ЗАПРОС [--bank B] [--limit N]    поиск из CLI\n  \
-                 mnemo eval --labels F           Recall@k и nDCG@k по ручной разметке\n\n\
+                 mnemo eval --labels F           Recall@k и nDCG@k по ручной разметке\n  \
+                 mnemo admin create-key [--scope admin|bank] [--bank B] [--label L]\n  \
+                 mnemo admin list-keys\n  \
+                 mnemo admin revoke-key <UUID>\n\n\
                  общие: --model DIR --db URL --min N --max N"
             );
             std::process::exit(2);
@@ -87,6 +92,8 @@ struct Opts {
     corpus: Option<PathBuf>,
     labels: Option<PathBuf>,
     config: Option<PathBuf>,
+    scope: Option<String>,
+    label: Option<String>,
     positional: Vec<String>,
 }
 
@@ -102,6 +109,8 @@ impl Opts {
             corpus: None,
             labels: None,
             config: None,
+            scope: None,
+            label: None,
             positional: vec![],
         };
         let mut it = args.iter();
@@ -116,6 +125,8 @@ impl Opts {
                 "--limit" => o.limit = value().parse().ok(),
                 "--corpus" => o.corpus = Some(PathBuf::from(value())),
                 "--labels" => o.labels = Some(PathBuf::from(value())),
+                "--scope" => o.scope = Some(value()),
+                "--label" => o.label = Some(value()),
                 "--config" | "-c" => o.config = Some(PathBuf::from(value())),
                 other => o.positional.push(other.to_string()),
             }
@@ -137,6 +148,102 @@ fn spans_fn(t: &tokenizers::Tokenizer) -> impl Fn(&str, usize) -> Vec<std::ops::
 
 fn count_fn(t: &tokenizers::Tokenizer) -> impl Fn(&str) -> usize + '_ {
     move |s: &str| t.encode(s, false).map(|e| e.get_ids().len()).unwrap_or(0)
+}
+
+/// `mnemo admin create-key | list-keys | revoke-key` — выдача и отзыв ключей.
+///
+/// Первый админский ключ выдаётся только этой командой и напрямую в базу:
+/// у сервиса нет ни bootstrap-токена, ни ключа по умолчанию (§10).
+async fn admin_cmd(o: &Opts) -> anyhow::Result<()> {
+    let sub = o.positional.first().map(String::as_str).unwrap_or("");
+    let url = o.db.clone();
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("sql/migrations");
+    let mut client = db::connect_migrated(&url, &dir).await?;
+
+    match sub {
+        "create-key" => {
+            let scope = o.scope.clone().unwrap_or_else(|| "admin".to_string());
+            let bank = o.bank.clone();
+            let label = o.label.clone().unwrap_or_default();
+            let admin = match scope.as_str() {
+                "admin" => true,
+                "bank" => false,
+                other => anyhow::bail!("scope должен быть admin или bank, получен {other}"),
+            };
+            if admin && bank.is_some() {
+                anyhow::bail!("админскому ключу банк не нужен");
+            }
+            if !admin && bank.is_none() {
+                anyhow::bail!("для scope=bank нужен --bank B");
+            }
+            let (id, key) =
+                crate::auth::create(&mut client, admin, bank.as_deref(), &label).await?;
+            // Полный ключ печатается один раз и больше нигде не появляется.
+            println!("{key}");
+            eprintln!(
+                "key_id {id}  scope {scope}  bank {}  label {label}",
+                bank.unwrap_or_else(|| "-".into())
+            );
+        }
+        "list-keys" => {
+            let rows = client
+                .query(
+                    "select k.id, k.prefix, k.scope, b.key, k.label, k.created_at, k.last_used_at, k.revoked_at
+                       from api_keys k left join banks b on b.id = k.bank_id
+                      order by k.created_at",
+                    &[],
+                )
+                .await?;
+            if rows.is_empty() {
+                eprintln!("ключей нет; выдайте первый: mnemo admin create-key --scope admin");
+            }
+            for r in &rows {
+                let fmt = |i: usize| -> String {
+                    r.get::<_, Option<time::OffsetDateTime>>(i)
+                        .map(|v| {
+                            v.format(&time::macros::format_description!(
+                                "[year]-[month]-[day] [hour]:[minute]"
+                            ))
+                            .unwrap_or_default()
+                        })
+                        .unwrap_or_else(|| "-".to_string())
+                };
+                println!(
+                    "{}  {:<7}  банк {:<16}  создан {}  последний {}  {}",
+                    r.get::<_, uuid::Uuid>(0),
+                    r.get::<_, String>(2),
+                    r.get::<_, Option<String>>(3).as_deref().unwrap_or("-"),
+                    fmt(5),
+                    fmt(6),
+                    match r.get::<_, Option<time::OffsetDateTime>>(7) {
+                        Some(_) => "ОТОЗВАН".to_string(),
+                        None => String::new(),
+                    },
+                );
+            }
+        }
+        "revoke-key" => {
+            let id = o
+                .positional
+                .get(1)
+                .ok_or_else(|| anyhow::anyhow!("нужен UUID: mnemo admin revoke-key <UUID>"))?;
+            let parsed: uuid::Uuid = id.parse()?;
+            let n = client
+                .execute(
+                    "update api_keys set revoked_at = now() where id = $1 and revoked_at is null",
+                    &[&parsed],
+                )
+                .await?;
+            if n == 0 {
+                anyhow::bail!("ключ {parsed} не найден или уже отозван");
+            }
+            eprintln!("ключ {parsed} отозван");
+        }
+        other => anyhow::bail!(
+            "неизвестная команда admin: {other} (create-key | list-keys | revoke-key)"
+        ),
+    }
+    Ok(())
 }
 
 fn bench(o: &Opts) -> anyhow::Result<()> {
@@ -385,6 +492,9 @@ async fn ingest(o: &Opts) -> anyhow::Result<()> {
             continue;
         }
         let t2 = Instant::now();
+        if !db::bank_exists(&mut client, &bank).await? {
+            anyhow::bail!("банк {bank} не найден; создайте его командой POST /v1/banks");
+        }
         let dref = db::begin_document(&mut client, &doc).await?;
         db::finalize_document(&mut client, &dref, &rows).await?;
         let db_ms = t2.elapsed().as_millis() as u64;

@@ -12,9 +12,7 @@
 
 use axum::http::StatusCode;
 
-use crate::testing::{
-    boot_without_model, db_lock, post_json, sha256, test_database_url, upload, wait_ready, Fake,
-};
+use crate::testing::{boot_without_model, db_lock, sha256, test_database_url, wait_ready, Fake};
 
 #[tokio::test]
 async fn upload_becomes_searchable_without_a_model() {
@@ -25,8 +23,10 @@ async fn upload_becomes_searchable_without_a_model() {
         eprintln!("MNEMO_TEST_DATABASE_URL не задан — тест пропущен");
         return;
     };
-    let state = boot_without_model(&url).await.expect("подъём сервиса");
-    let app = crate::api::router(state.clone());
+    let app = boot_without_model(&url).await.expect("подъём сервиса");
+    let state = app.state.clone();
+    // Банк создаёт админ (§10): автосоздания при загрузке больше нет.
+    assert_eq!(app.create_bank("e2e").await, StatusCode::CREATED);
 
     let md = "# Настройка архивации\n\
               WAL архивируется в pgBackRest, восстановление проверяется на стенде.\n\
@@ -34,7 +34,7 @@ async fn upload_becomes_searchable_without_a_model() {
 
     // Новый документ принимается в очередь — 202, не 200 (§9).
     assert_eq!(
-        upload(&app, "e2e", "backup/wal.md", md).await,
+        app.upload("e2e", "backup/wal.md", md).await,
         StatusCode::ACCEPTED
     );
 
@@ -73,15 +73,12 @@ async fn upload_becomes_searchable_without_a_model() {
 
     // Повторная загрузка того же текста — no-op по hash (§9 шаг 4): очередь не
     // засоряется, ответ 200 с unchanged=true.
-    assert_eq!(
-        upload(&app, "e2e", "backup/wal.md", md).await,
-        StatusCode::OK
-    );
+    assert_eq!(app.upload("e2e", "backup/wal.md", md).await, StatusCode::OK);
 
     // Другой текст — новая ревизия, документ уходит в очередь заново.
     let other = format!("{md}\nДобавлен абзац про расписание резервного копирования.\n");
     assert_eq!(
-        upload(&app, "e2e", "backup/wal.md", &other).await,
+        app.upload("e2e", "backup/wal.md", &other).await,
         StatusCode::ACCEPTED
     );
     assert_ne!(sha256(md), sha256(&other));
@@ -113,12 +110,12 @@ async fn upload_becomes_searchable_without_a_model() {
     assert!(chunks > 0, "у активной ревизии есть чанки");
 
     // Поиск через HTTP: контракт §10 — полный Markdown, budget и ranks.
-    let (status, body) = post_json(
-        &app,
-        "/v1/banks/e2e/search",
-        r#"{"query":"архивация wal","limit":5,"max_tokens":5000}"#,
-    )
-    .await;
+    let (status, body) = app
+        .post_json(
+            "/v1/banks/e2e/search",
+            r#"{"query":"архивация wal","limit":5,"max_tokens":5000}"#,
+        )
+        .await;
     assert_eq!(status, StatusCode::OK, "поиск ответил {status}: {body}");
     let v: serde_json::Value = serde_json::from_str(&body).unwrap();
     let items = v["items"].as_array().unwrap();
@@ -142,27 +139,26 @@ async fn upload_becomes_searchable_without_a_model() {
     assert_eq!(sum, v["returned_tokens"].as_i64().unwrap());
 
     // Бюджет: max_tokens=1 оставляет усечённый ответ, а не пустой.
-    let (_, tight) = post_json(
-        &app,
-        "/v1/banks/e2e/search",
-        r#"{"query":"архивация wal","limit":5,"max_tokens":1}"#,
-    )
-    .await;
+    let (_, tight) = app
+        .post_json(
+            "/v1/banks/e2e/search",
+            r#"{"query":"архивация wal","limit":5,"max_tokens":1}"#,
+        )
+        .await;
     let tight: serde_json::Value = serde_json::from_str(&tight).unwrap();
     assert_eq!(tight["truncated"].as_bool(), Some(true));
     assert_eq!(tight["items"].as_array().unwrap().len(), 1);
 
     // Пустой запрос — понятная 4xx, а не 500 и не пустая выдача.
-    let (status, _) = post_json(&app, "/v1/banks/e2e/search", r#"{"query":"   "}"#).await;
+    let (status, _) = app
+        .post_json("/v1/banks/e2e/search", r#"{"query":"   "}"#)
+        .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
 
     // Банковская изоляция: чужой банк не видит чужих документов.
-    let (status, body) = post_json(
-        &app,
-        "/v1/banks/nothing/search",
-        r#"{"query":"archivация"}"#,
-    )
-    .await;
+    let (status, body) = app
+        .post_json("/v1/banks/nothing/search", r#"{"query":"archivация"}"#)
+        .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let other: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(other["items"].as_array().unwrap().len(), 0);

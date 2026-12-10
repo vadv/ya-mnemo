@@ -9,7 +9,7 @@ use std::sync::Arc;
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use sha2::{Digest, Sha256};
 use tokio_postgres::Row;
@@ -38,8 +38,14 @@ pub const MAX_KEY_BYTES: usize = 1024;
         bank_stats,
         status,
         search,
+        delete_bank,
+        create_key,
+        list_keys,
+        revoke_key,
     ),
     components(schemas(
+        CreateKeyRequest,
+        KeyRow,
         BankList,
         BankStats,
         DocumentList,
@@ -63,12 +69,23 @@ struct ErrorBody {
 pub fn router(state: Arc<super::service::AppState>) -> Router<()> {
     // Состояние объявлено в типе роутера: обработчики берут State<Arc<AppState>>,
     // а Router::new() по умолчанию — это Router<()>.
-    let r: Router<Arc<super::service::AppState>> = Router::new()
+    use axum::middleware;
+
+    // Открытые пути: их дёргает оркестратор и никто, кроме него.
+    let public: Router<Arc<super::service::AppState>> = Router::new()
         .route("/health/live", get(live))
         .route("/health/ready", get(ready))
-        .route("/openapi.json", get(openapi))
+        .route("/openapi.json", get(openapi));
+
+    // Всё остальное — под ключом (§10). Аутентификация ставится внутри observe,
+    // чтобы 401 тоже попадал в лог, и до обработчика: PUT синхронно режет
+    // markdown, поэтому без ключа это был бы бесплатный CPU-DoS.
+    let protected: Router<Arc<super::service::AppState>> = Router::new()
         .route("/v1/status", get(status))
         .route("/v1/banks", get(list_banks).post(create_bank))
+        .route("/v1/banks/{bank}", delete(delete_bank))
+        .route("/v1/admin/keys", get(list_keys).post(create_key))
+        .route("/v1/admin/keys/{id}", delete(revoke_key))
         .route("/v1/banks/{bank}/stats", get(bank_stats))
         .route("/v1/banks/{bank}/search", post(search))
         .route(
@@ -79,12 +96,20 @@ pub fn router(state: Arc<super::service::AppState>) -> Router<()> {
             "/v1/banks/{bank}/documents/{*key}",
             get(get_document).put(put_document).delete(delete_document),
         )
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            crate::auth::authenticate,
+        ));
+
+    let r: Router<Arc<super::service::AppState>> = Router::new()
+        .merge(public)
+        .merge(protected)
         // Тело ограничено до чтения, иначе один большой PUT положит процесс.
         .layer(tower_http::limit::RequestBodyLimitLayer::new(
             MAX_BODY_BYTES,
         ))
-        // observe — внешний слой: он видит и 413 от ограничения тела тоже.
-        .layer(axum::middleware::from_fn_with_state(state.clone(), observe));
+        // observe — внешний слой: он видит и 413, и 401.
+        .layer(middleware::from_fn_with_state(state.clone(), observe));
     r.with_state(state)
 }
 
@@ -101,7 +126,18 @@ async fn ready(State(s): State<Arc<super::service::AppState>>) -> Response {
 }
 
 async fn openapi() -> Json<serde_json::Value> {
-    Json(serde_json::to_value(ApiDoc::openapi()).expect("OpenAPI строится"))
+    let mut doc = serde_json::to_value(ApiDoc::openapi()).expect("OpenAPI строится");
+    // Bearer-ключ объявляется здесь, а не в宏атрице: /health/* в спеку не
+    // входят, поэтому под схему попадают все перечисленные пути (§10).
+    doc["components"]["securitySchemes"] = serde_json::json!({
+        "bearer_auth": {
+            "type": "http",
+            "scheme": "bearer",
+            "description": "Ключ API: admin или bank. Выдаётся `mnemo admin create-key`.",
+        }
+    });
+    doc["security"] = serde_json::json!([{"bearer_auth": []}]);
+    Json(doc)
 }
 
 /// Request id, маршрут, статус и длительность — на каждый запрос (§11).
@@ -166,8 +202,11 @@ struct BankList {
 
 #[utoipa::path(get, path = "/v1/banks", responses((status = 200, body = BankList)))]
 async fn list_banks(
+    id: axum::extract::Extension<crate::auth::Identity>,
     State(s): State<Arc<super::service::AppState>>,
 ) -> Result<Json<BankList>, ApiError> {
+    id.require_admin()?;
+
     let t = obs::start("api_list_banks");
     let client = &mut s.client().await?;
     let rows = client
@@ -209,9 +248,12 @@ async fn list_banks(
     responses((status = 201, description = "создан"), (status = 200, description = "уже существует"))
 )]
 async fn create_bank(
+    id: axum::extract::Extension<crate::auth::Identity>,
     State(s): State<Arc<super::service::AppState>>,
     Json(body): Json<serde_json::Value>,
 ) -> Result<impl IntoResponse, ApiError> {
+    id.require_admin()?;
+
     let key = body
         .get("key")
         .and_then(|v| v.as_str())
@@ -272,8 +314,11 @@ struct BankDocCounts {
 )]
 async fn bank_stats(
     State(s): State<Arc<super::service::AppState>>,
+    id: axum::extract::Extension<crate::auth::Identity>,
     Path(bank): Path<String>,
 ) -> Result<Json<BankStats>, ApiError> {
+    id.require_bank(&bank)?;
+
     let t = obs::start("api_bank_stats");
     let client = &mut s.client().await?;
     let row = client
@@ -417,6 +462,7 @@ fn validate_key(v: &str, what: &str) -> Result<(), ApiError> {
 )]
 async fn post_document(
     State(s): State<Arc<super::service::AppState>>,
+    id: axum::extract::Extension<crate::auth::Identity>,
     Path(bank): Path<String>,
     headers: HeaderMap,
     body: String,
@@ -431,7 +477,7 @@ async fn post_document(
             )
         })?
         .to_string();
-    ingest_document(s, bank, key, body).await
+    ingest_document(s, &id, bank, key, body).await
 }
 
 /// Тело — сам markdown; ключ берётся из пути.
@@ -446,20 +492,24 @@ async fn post_document(
 )]
 async fn put_document(
     State(s): State<Arc<super::service::AppState>>,
+    id: axum::extract::Extension<crate::auth::Identity>,
     Path((bank, key)): Path<(String, String)>,
     body: String,
 ) -> Result<impl IntoResponse, ApiError> {
-    ingest_document(s, bank, key, body).await
+    ingest_document(s, &id, bank, key, body).await
 }
 
 /// Общая ветка POST и PUT: валидация → синхронная нарезка → постановка в очередь.
 async fn ingest_document(
     s: Arc<super::service::AppState>,
+    id: &crate::auth::Identity,
     bank: String,
     key: String,
     body: String,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let t = obs::start("api_ingest_document");
+    // Проверка прав до нарезки: чужой банк не должен доходить до CPU-работы.
+    id.require_bank(&bank)?;
     validate_key(&bank, "bank")?;
     validate_key(&key, "key")?;
 
@@ -506,6 +556,14 @@ async fn ingest_document(
     admission_control(client, s.max_pending_documents()).await?;
 
     // Тот же контент уже лежит готовой ревизией — очередь не засоряем (§9 шаг 4).
+    // Банк создаёт админ (§10): загрузка в несуществующий — 404.
+    if !db::bank_exists(client, &bank).await? {
+        return Err(ApiError::NotFound(
+            "bank_not_found",
+            format!("банк {bank} не найден; создайте его админским ключом"),
+        ));
+    }
+
     if db::ready_hash(client, &bank, &key).await?.as_deref() == Some(hash.as_str()) {
         tracing::info!(bank = %bank, key = %key, "no-op: тот же hash");
         t.ok();
@@ -596,9 +654,12 @@ fn default_limit() -> i64 {
 )]
 async fn list_documents(
     State(s): State<Arc<super::service::AppState>>,
+    id: axum::extract::Extension<crate::auth::Identity>,
     Path(bank): Path<String>,
     Query(q): Query<ListQuery>,
 ) -> Result<Json<DocumentList>, ApiError> {
+    id.require_bank(&bank)?;
+
     let limit = q.limit.clamp(1, 1000);
     let client = &mut s.client().await?;
     let rows = match q.status.as_deref() {
@@ -659,8 +720,11 @@ fn document_summary(r: &Row) -> DocumentSummary {
 )]
 async fn get_document(
     State(s): State<Arc<super::service::AppState>>,
+    id: axum::extract::Extension<crate::auth::Identity>,
     Path((bank, key)): Path<(String, String)>,
 ) -> Result<Json<DocumentState>, ApiError> {
+    id.require_bank(&bank)?;
+
     let client = &mut s.client().await?;
     let row = client
         .query_opt(
@@ -708,8 +772,11 @@ async fn get_document(
 )]
 async fn delete_document(
     State(s): State<Arc<super::service::AppState>>,
+    id: axum::extract::Extension<crate::auth::Identity>,
     Path((bank, key)): Path<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
+    id.require_bank(&bank)?;
+
     let client = &mut s.client().await?;
     if db::delete_document(client, &bank, &key).await? {
         tracing::info!(bank = %bank, key = %key, "документ удалён");
@@ -775,8 +842,11 @@ struct PostgresQueueStatus {
 
 #[utoipa::path(get, path = "/v1/status", responses((status = 200, body = ServiceStatus)))]
 async fn status(
+    id: axum::extract::Extension<crate::auth::Identity>,
     State(s): State<Arc<super::service::AppState>>,
 ) -> Result<Json<ServiceStatus>, ApiError> {
+    id.require_admin()?;
+
     let t = obs::start("api_status");
     let client = &mut s.client().await?;
     let row = client
@@ -921,9 +991,12 @@ struct SearchItem {
 )]
 async fn search(
     State(s): State<Arc<super::service::AppState>>,
+    id: axum::extract::Extension<crate::auth::Identity>,
     Path(bank): Path<String>,
     Json(req): Json<SearchRequest>,
 ) -> Result<Json<SearchResponse>, ApiError> {
+    id.require_bank(&bank)?;
+
     let t = obs::start("api_search");
     validate_key(&bank, "bank")?;
 
@@ -1030,4 +1103,183 @@ async fn search(
         truncated,
         items,
     }))
+}
+
+/// Удаление банка вместе с документами и чанками — только админ (§10).
+#[utoipa::path(
+    delete, path = "/v1/banks/{bank}",
+    params(("bank" = String, Path)),
+    responses(
+        (status = 204, description = "банк удалён"),
+        (status = 401, body = ErrorBody),
+        (status = 403, body = ErrorBody),
+        (status = 404, body = ErrorBody)
+    )
+)]
+async fn delete_bank(
+    State(s): State<Arc<super::service::AppState>>,
+    id: axum::extract::Extension<crate::auth::Identity>,
+    Path(bank): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    id.require_admin()?;
+    let t = obs::start("api_delete_bank");
+    let client = &mut s.client().await?;
+    // Каскад идёт от banks: документы и чанки удаляются вместе с ним.
+    let n = client
+        .execute("delete from banks where key = $1", &[&bank])
+        .await?;
+    t.ok();
+    if n == 0 {
+        return Err(ApiError::NotFound(
+            "bank_not_found",
+            format!("банк {bank} не найден"),
+        ));
+    }
+    tracing::info!(bank = %bank, key_prefix = %id.prefix, "банк удалён");
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(serde::Deserialize, ToSchema)]
+struct CreateKeyRequest {
+    /// `admin` или `bank`.
+    scope: String,
+    /// Обязателен для `bank`, запрещён для `admin`.
+    bank: Option<String>,
+    /// Название для человека: «агент поддержки».
+    label: Option<String>,
+}
+
+/// Выдача ключа: полный ключ показывается один раз и нигде не сохраняется.
+#[utoipa::path(
+    post, path = "/v1/admin/keys",
+    request_body = serde_json::Value,
+    responses(
+        (status = 201, description = "ключ выдан, полный ключ только здесь"),
+        (status = 400, body = ErrorBody),
+        (status = 401, body = ErrorBody),
+        (status = 403, body = ErrorBody)
+    )
+)]
+async fn create_key(
+    State(s): State<Arc<super::service::AppState>>,
+    id: axum::extract::Extension<crate::auth::Identity>,
+    Json(body): Json<CreateKeyRequest>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    id.require_admin()?;
+    let t = obs::start("api_create_key");
+    let label = body.label.unwrap_or_default();
+    let (key_id, key) = {
+        let client = &mut s.client().await?;
+        match body.scope.as_str() {
+            "admin" => crate::auth::create(client, true, None, &label).await?,
+            "bank" => {
+                let bank = body.bank.clone().ok_or_else(|| {
+                    ApiError::BadRequest("bank_required", "для scope=bank нужен bank".into())
+                })?;
+                validate_key(&bank, "bank")?;
+                crate::auth::create(client, false, Some(&bank), &label).await?
+            }
+            other => {
+                return Err(ApiError::BadRequest(
+                    "invalid_scope",
+                    format!("scope должен быть admin или bank, получен {other}"),
+                ))
+            }
+        }
+    };
+    t.ok();
+    // Полный ключ уходит клиенту и больше нигде не появляется.
+    tracing::info!(key_id = %key_id, scope = %body.scope, key_prefix = %crate::auth::prefix_of(&key), "ключ выдан");
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({
+            "key": key,
+            "key_id": key_id,
+            "scope": body.scope,
+            "bank": body.bank,
+            "label": label,
+            "note": "полный ключ показан один раз; в базе лежит только sha256",
+        })),
+    ))
+}
+
+#[derive(serde::Serialize, ToSchema)]
+struct KeyRow {
+    key_id: String,
+    prefix: String,
+    scope: String,
+    bank: Option<String>,
+    label: String,
+    created_at: String,
+    last_used_at: Option<String>,
+    revoked_at: Option<String>,
+}
+
+/// Список ключей: префиксы и метаданные, без хэшей и без полного ключа.
+#[utoipa::path(
+    get, path = "/v1/admin/keys",
+    responses((status = 200, description = "список ключей"))
+)]
+async fn list_keys(
+    State(s): State<Arc<super::service::AppState>>,
+    id: axum::extract::Extension<crate::auth::Identity>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    id.require_admin()?;
+    let client = &mut s.client().await?;
+    let rows = client
+        .query(
+            "select k.id, k.prefix, k.scope, b.key, k.label, k.created_at, k.last_used_at, k.revoked_at
+               from api_keys k
+               left join banks b on b.id = k.bank_id
+              order by k.created_at",
+            &[],
+        )
+        .await?;
+    Ok(Json(serde_json::json!({
+        "keys": rows.iter().map(|r| KeyRow {
+            key_id: r.get::<_, uuid::Uuid>(0).to_string(),
+            prefix: r.get(1),
+            scope: r.get(2),
+            bank: r.get(3),
+            label: r.get(4),
+            created_at: fmt_ts(Some(r.get(5))).unwrap_or_default(),
+            last_used_at: fmt_ts(r.get(6)),
+            revoked_at: fmt_ts(r.get(7)),
+        }).collect::<Vec<_>>(),
+    })))
+}
+
+/// Отзыв ключа: revoked_at, а не удаление строки (§10).
+#[utoipa::path(
+    delete, path = "/v1/admin/keys/{id}",
+    params(("id" = String, Path)),
+    responses(
+        (status = 204, description = "ключ отозван"),
+        (status = 404, body = ErrorBody)
+    )
+)]
+async fn revoke_key(
+    State(s): State<Arc<super::service::AppState>>,
+    id: axum::extract::Extension<crate::auth::Identity>,
+    Path(key_id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    id.require_admin()?;
+    let parsed: uuid::Uuid = key_id
+        .parse()
+        .map_err(|_| ApiError::BadRequest("invalid_key_id", format!("{key_id} не uuid")))?;
+    let client = &mut s.client().await?;
+    let n = client
+        .execute(
+            "update api_keys set revoked_at = now() where id = $1 and revoked_at is null",
+            &[&parsed],
+        )
+        .await?;
+    if n == 0 {
+        return Err(ApiError::NotFound(
+            "key_not_found",
+            format!("ключ {parsed} не найден или уже отозван"),
+        ));
+    }
+    tracing::info!(key_id = %parsed, "ключ отозван");
+    Ok(StatusCode::NO_CONTENT)
 }

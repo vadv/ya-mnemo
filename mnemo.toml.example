@@ -9,3 +9,6 @@ db_max_connections = 10
 model_idle_ttl_secs = 0     # 0 = не выгружать (по умолчанию): drop весов не возвращает память ОС
 embed_batch_size = 8
 max_pending_documents = 1000
+
+# Секретов здесь нет: ключи API лежат хэшами в PostgreSQL и выдаются командой
+#   mnemo admin create-key --scope admin | --scope bank --bank B

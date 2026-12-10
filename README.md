@@ -1,38 +1,46 @@
 # ya-mnemo
 
-База знаний для AI-агентов: загрузили markdown — получили гибридный поиск
-(dense + FTS) из PostgreSQL. Одна инфраструктурная зависимость, модель
-считается локально на CPU, в рантайме нет ни Docker, ни Python.
+База знаний для AI-агентов: загружаете Markdown, ищете обычным текстом,
+получаете готовые фрагменты документа.
 
-Что происходит: PostgreSQL хранит документы, чанки, FTS-индекс и векторы;
-эмбеддинги считает BGE-M3 (1024 измерения) через Rust Candle; durable-воркер
-в том же PostgreSQL переваривает очередь загруженных документов.
+Один Rust-бинарь: HTTP API, очередь обработки и поиск. Единственная
+инфраструктурная зависимость — PostgreSQL с pgvector. Модель BGE-M3 считается
+локально на CPU, в рантайме нет ни Docker, ни Python, ни внешних API.
+
+## Чем это отличается от grep
+
+- **Ищет по смыслу, в том числе между языками.** Запрос «за сколько дней
+  подавать заявку на отпуск» находит английский абзац про leave requests.
+- **Ранжирует, а не вываливает всё.** Ответ — top-N, а не все совпадения в файле.
+- **Отдаёт готовый контекст.** Каждый результат — целый Markdown-фрагмент с
+  путём заголовков и числом токенов, а не строка исходника.
+- **Точные термины тоже работают.** Имена параметров, метрики и коды находит
+  полнотекстовый поиск (`HR_LEAVE_LEAD_TIME_DAYS`), который dense-поиск размывает.
+- **Изолированные банки знаний.** Каждый банк — отдельный контекст; поиск идёт
+  внутри одного банка.
 
 ## Что нужно
 
 | | |
 |---|---|
-| Rust | stable (проверено на 1.99) |
-| PostgreSQL | с расширением **pgvector** (проверено на 18.6 + pgvector 1.0.0) |
-| Модель | BGE-M3 в `models/bge-m3/`, 2.2 GB, CPU-only |
+| Rust | stable |
+| PostgreSQL | с расширением **pgvector** |
+| Модель | BGE-M3 в `models/bge-m3/`, ~2.2 GB, CPU |
 
 ```sh
-# macOS
-brew install postgresql@18 pgvector
-# из исходников, если пакета нет
-git clone --branch v1.0.0 https://github.com/pgvector/pgvector && cd pgvector
-make PG_CONFIG=/opt/homebrew/bin/pg_config && make install
+brew install postgresql@18 pgvector                     # macOS
+apt install postgresql-18 postgresql-18-pgvector        # Debian/Ubuntu
 ```
 
-Миграция `0001_init.sql` сама выполняет `create extension if not exists vector`,
-поэтому у роли подключения должны быть права на создание расширения
-(superuser, либо заранее созданный `extension` в базе).
+Миграции при старте сами выполняют `create extension if not exists vector`,
+поэтому роли подключения нужны права на создание расширения (superuser либо
+заранее созданный extension в базе).
 
 ### Модель
 
-В официальном репозитории `BAAI/bge-m3` нет `model.safetensors` — только
-`pytorch_model.bin`, а Candle читает safetensors. Берём из зеркала, где
-небольшие файлы совпадают по sha с официальными:
+В официальном репозитории `BAAI/bge-m3` нет `model.safetensors` (только
+`pytorch_model.bin`), а Candle читает safetensors. Берём зеркало с теми же
+весами:
 
 ```sh
 mkdir -p models/bge-m3/1_Pooling && cd models/bge-m3
@@ -41,46 +49,102 @@ curl -L -O $BASE/config.json -O $BASE/tokenizer.json -O $BASE/model.safetensors
 curl -L -o 1_Pooling/config.json $BASE/1_Pooling/config.json
 ```
 
-sha256 ожидаемых файлов:
-
-```
-993b2248881724788dcab8c644a91dfd63584b6e5604ff2037cb5541e1e38e7e  model.safetensors
-21106b6d7dab2952c1d496fb21d5dc9db75c28ed361a05f5020bbba27810dd08  tokenizer.json
-```
-
-## Сборка и запуск
+## Запуск
 
 ```sh
 cargo build --release
-cp mnemo.toml.example mnemo.toml     # поправить database_url и model_dir
+cp mnemo.toml.example mnemo.toml     # поправить database_url, model_dir, cpu_threads
 ./target/release/mnemo serve --config mnemo.toml
 ```
 
+Обязательные параметры конфига:
+
 ```toml
-database_url = "postgres://127.0.0.1:5432/mnemo"
-model_dir   = "models/bge-m3"
-cpu_threads = 8            # по CPU quota процесса, а не по числу logical CPUs
-http_addr   = "127.0.0.1:8090"
+database_url = "postgres://mnemo@127.0.0.1:5432/mnemo"
+model_dir    = "models/bge-m3"
+cpu_threads  = 8          # по CPU quota процесса, а не по числу logical CPUs
 ```
 
-Миграции применяются на старте — отдельно ничего накатывать не нужно.
-Сервис поднимает слушателя только после самопроверки энкодера (размерность,
-конечность значений, L2-норма):
+`database_url` можно не писать в файл, а задать `MNEMO_DATABASE_URL`.
+
+Миграции применяются на старте. Сервис открывает порт только после самопроверки
+энкодера (размерность, конечность значений, L2-норма):
 
 ```sh
 curl -s localhost:8090/health/ready    # 200 — можно принимать трафик
 curl -s localhost:8090/v1/status       # модель, пул соединений, очереди
 ```
 
-Остановка — `SIGTERM`: readiness снимается сразу, а очередь лежит в PostgreSQL,
+Остановка — `SIGTERM`: readiness снимается, а очередь хранится в PostgreSQL,
 поэтому следующий процесс продолжит с того же места.
 
-## Первый запрос
+## Ключи
 
-Загрузим короткий документ и поищем по нему тремя разными способами — так
-видно, чем гибридный поиск отличается от «вектора или полнотекста».
+Все запросы к `/v1/...` требуют `Authorization: Bearer <ключ>`. Открыты только
+`/health/*` и `/openapi.json`; без ключа и с мусорным — `401`.
+
+Ключей два вида:
+
+| scope | что можно |
+|---|---|
+| `admin` | создавать и удалять банки, выдавать и отзывать ключи, видеть все банки |
+| `bank` | только свой банк: документы, поиск, статистика |
+
+Первый админский ключ выдаётся командой: у сервиса нет ни ключа по умолчанию,
+ни bootstrap-переменной в окружении.
 
 ```sh
+cargo run --release -- admin create-key --scope admin --label 'первый админ'
+# mnemo_8f14c2e0a7b9d3...   полный ключ: показан один раз, в базе только sha256
+# key_id 3f1c...  scope admin  bank -  label первый админ
+```
+
+Секретов в конфиге нет вовсе. В PostgreSQL лежат sha256 ключа и первые 13
+символов — для списка и логов. Полный ключ не пишется ни в базу, ни в лог, ни
+в ответ на последующие запросы.
+
+Дальше — через API или ту же команду:
+
+```sh
+ADMIN="Authorization: Bearer mnemo_8f14c2e0a7b9d3..."
+
+# банк (только админ)
+curl -s -X POST localhost:8090/v1/banks -H "$ADMIN" -H 'content-type: application/json' \
+  -d '{"key":"demo"}'                                # {"key":"demo"}
+
+# ключ для этого банка
+curl -s -X POST localhost:8090/v1/admin/keys -H "$ADMIN" -H 'content-type: application/json' \
+  -d '{"scope":"bank","bank":"demo","label":"агент поддержки"}'
+
+# то же из CLI
+cargo run --release -- admin create-key --scope bank --bank demo --label 'агент поддержки'
+cargo run --release -- admin list-keys
+cargo run --release -- admin revoke-key 33cb848c-9e4b-4dd2-bb21-7de7bd9496fc
+```
+
+Ключ работает, пока не отозван: `revoke-key` ставит `revoked_at`, и следующий
+же запрос с ним получает `401`.
+
+Изоляция видна в двух ответах:
+
+```sh
+# чужой банк — 404, а не 403: существование чужого банка не раскрывается
+curl -s -X POST localhost:8090/v1/banks/other/search -H "$BANK" \
+  -H 'content-type: application/json' -d '{"query":"отпуск"}'
+{"error":{"code":"bank_not_found","message":"банк other не найден","retryable":false}}
+
+# админская операция под банковским ключом — 403
+curl -s localhost:8090/v1/admin/keys -H "$BANK"
+{"error":{"code":"admin_required","message":"операция доступна только админскому ключу","retryable":false}}
+```
+
+Банк создаёт только админ: загрузка в несуществующий банк — `404`,
+автосоздания нет.
+## Первый документ
+
+```sh
+H="Authorization: Bearer $ADMIN"           # админский ключ из раздела выше
+
 cat > hr-leave.md <<'MD'
 # Отпуск и командировки
 
@@ -93,85 +157,27 @@ date. The approval route goes through the line manager, not through HR.
 Срок в календарных днях задаёт параметром HR_LEAVE_LEAD_TIME_DAYS.
 MD
 
-curl -s -X PUT localhost:8090/v1/banks/demo/documents/hr/leave.md \
-  -H 'content-type: text/markdown' --data-binary @hr-leave.md
+curl -s -X PUT localhost:8090/v1/banks/demo/documents/hr%2Fleave.md \
+  -H "$H" -H 'content-type: text/markdown' --data-binary @hr-leave.md
 ```
 
-Ответ — `202 Accepted`: документ встал в очередь, индексация асинхронная.
-
-```json
-{"bank":"demo","document_id":1,"generation":1,"key":"hr/leave.md",
- "status":"pending","unchanged":false}
-```
-
-Пока воркер не дошёл до `ready`, поиск по банку вернёт пустой результат;
-через пару секунд документ уже ищется — статус видно в `GET …/documents/…`:
-
-```sh
-export MNEMO_DATABASE_URL="postgres://127.0.0.1:5432/mnemo"   # для CLI
-
-# 1. по смыслу, по-русски — текст документа английский в этой части
-./target/release/mnemo search "за сколько дней надо подавать заявку на отпуск" --bank demo
-
-# 2. тот же смысл по-английски: BGE-M3 кросс-lingual, dense-веть связывает языки
-./target/release/mnemo search "how far in advance should a leave request be filed" --bank demo
-
-# 3. по имени параметра — сюда работает lexical-веть (FTS), dense её размывает
-./target/release/mnemo search "HR_LEAVE_LEAD_TIME_DAYS" --bank demo
-```
-
-Первый и второй запросы находят документ с одинаковым score; третий — с
-удвоенным, потому что попал в обе ветви сразу и RRF суммировал вклады:
-
-```
-запрос: HR_LEAVE_LEAD_TIME_DAYS
-найдено 1 чанков; encode 161 ms, поиск 2 ms
-
-#1  hr/leave.md #1 — 99 токенов, score 1.967213
-     Отпуск и командировки Заявка на отпуск подаётся не позднее чем за две
-     недели до его начала. …
-```
-
-`score` — Reciprocal Rank Fusion, это не «уверенность»: важен порядок, а не
-абсолютное значение.
-
-## Загрузка документа
-
-Ключ документа — непрозрачная строка: слэши разрешены (в URL энкодировать как
-`%2F`), нормализации нет. Два способа передачи:
-
-```sh
-# ключ в пути
-curl -i -X PUT localhost:8090/v1/banks/demo/documents/hr/leave.md \
-  -H 'content-type: text/markdown' --data-binary @hr-leave.md
-
-# или ключ в заголовке — удобно, когда ключ в пути неудобен
-curl -i -X POST localhost:8090/v1/banks/demo/documents \
-  -H 'X-Document-Key: hr/leave.md' \
-  -H 'content-type: text/markdown' --data-binary @hr-leave.md
-```
-
-Коды: `202` — принят в очередь; `200` — тот же `content_hash`, очередь не
-тронута; `413` — тело больше 10 MiB; `400` — невалидный ключ.
-
-Статус и содержимое:
-
-```sh
-curl -s localhost:8090/v1/banks/demo/documents/hr%2Fleave.md   # статус, generation, чанки
-curl -s localhost:8090/v1/banks/demo/stats                      # counts и oldest_pending_at
-curl -s localhost:8090/v1/banks/demo/documents                  # список документов
-```
-
-Другой текст того же ключа — `202` и новая ревизия. Старая ревизия остаётся
-видимой (`active_generation`) до готовности новой, поэтому поиск никогда не
-остаётся пустым из-за переиндексации.
+Ответ `202` — документ в очереди, индексация асинхронная. Пока он не готов,
+поиск по банку его не видит; статус виден в `GET /v1/banks/demo/documents/hr%2Fleave.md`.
 
 ## Поиск
 
 ```sh
-curl -s -X POST localhost:8090/v1/banks/demo/search \
+curl -s -X POST localhost:8090/v1/banks/demo/search -H "$H" \
   -H 'content-type: application/json' \
-  -d '{"query":"как согласуется отпуск","limit":8}'
+  -d '{"query":"за сколько дней надо подавать заявку на отпуск","limit":5}'
+```
+
+```json
+{"bank":"demo","query":"за сколько дней надо подавать заявку на отпуск",
+ "returned_tokens":99,"truncated":false,
+ "items":[{"chunk_id":1,"document_key":"hr/leave.md","generation":1,
+           "chunk_no":1,"heading_path":"Отпуск и командировки",
+           "markdown":"...","tokens":99}]}
 ```
 
 | Параметр | По умолчанию | Предел |
@@ -180,79 +186,68 @@ curl -s -X POST localhost:8090/v1/banks/demo/search \
 | `limit` | 8 | 50 |
 | `max_tokens` | 5000 | 20000 |
 
-Бюджет `max_tokens` тратится жадно по rank: первый чанк возвращается всегда,
-остальные — пока влезает. `truncated: true` означает, что часть найденного в
-ответ не попала. В ответе у каждого чанка есть `heading_path`, `tokens`,
-`markdown` — весь текст, а не выжимка.
+`max_tokens` ограничивает суммарный размер ответа: фрагменты добавляются по
+порядку релевантности, пока влезают. `truncated: true` — часть найденного не
+попала в ответ.
 
-Поиск не ждёт очередь воркера и отдаёт то, что проиндексировано на момент
-запроса (dirty read без ретраев).
-
-### CLI
-
-Те же запросы без curl и без SQL — `mnemo search` использует ту же функцию
-`hybrid_search`, что и HTTP:
+### Поиск из CLI
 
 ```sh
-mnemo search "как согласуется отпуск" --bank demo --limit 5
-mnemo search "как собрать и опубликовать артефакты"        # без --bank: все банки
+export MNEMO_DATABASE_URL="postgres://mnemo@127.0.0.1:5432/mnemo"
+./target/release/mnemo search "как согласуется отпуск" --bank demo --limit 5
 ```
 
-CLI берёт адрес базы из `MNEMO_DATABASE_URL` (иначе `postgres://127.0.0.1:5432/mnemo`)
-и грузит модель на каждый вызов, поэтому первый запуск занимает 1–2 s.
+CLI использует ту же функцию поиска, что и HTTP, и грузит модель на каждый
+вызов (первый запуск ~1–2 s).
 
-## Остальные эндпоинты
-
-| Метод и путь | Что делает |
-|---|---|
-| `GET /health/live`, `GET /health/ready` | liveness и readiness |
-| `GET /v1/status` | модель, пул соединений, обе очереди |
-| `GET /openapi.json` | OpenAPI 3.1 |
-| `GET POST /v1/banks` | банки с counts / создать банк |
-| `GET /v1/banks/{bank}/stats` | counts документов, токены, oldest_pending_at |
-| `GET /v1/banks/{bank}/documents` | список документов со статусами |
-| `GET PUT DELETE /v1/banks/{bank}/documents/{key}` | получить / загрузить / удалить |
-| `POST /v1/banks/{bank}/search` | гибридный поиск |
-
-Ошибки машиночитаемые — всегда `code`, `message` и `retryable`:
-
-```json
-{"error":{"code":"inference_saturated","message":"очередь inference переполнена","retryable":true}}
-```
-
-`400`/`413`/`422` — ошибка клиента (ключ, размер тела, слишком много токенов
-в запросе), `404` — нет документа, `503` с `retryable: true` — переполнение
-(очередь ingest, очередь inference, пул соединений); такое стоит повторить.
-
-## Массовая загрузка
+## Загрузка корпуса
 
 ```sh
 ./target/release/mnemo ingest --corpus ./corpus --db "$MNEMO_DATABASE_URL"
 ```
 
 Банк по умолчанию — первый компонент пути (`corpus/<банк>/…`), файлы в корне
-корпуса попадают в банк `_root`. Опции: `--min 400 --max 800` (границы чанков
-в токенах BGE-M3), `--limit N` (сколько файлов), `--bank X` (принудительный
-банк). Замерено на корпусе из 262 markdown-файлов, ~740 тыс. токенов: около
-800 токенов/с на CPU (18 логических ядер).
+корпуса попадают в банк `_root`. Опции: `--bank X` (принудительный банк),
+`--limit N` (сколько файлов), `--min 400 --max 800` (границы чанков в токенах).
+
+## Эндпоинты
+
+| Метод и путь | Что делает |
+|---|---|
+| `GET /health/live`, `GET /health/ready` | liveness и readiness |
+| `GET /v1/status` | модель, пул соединений, обе очереди |
+| `GET /openapi.json` | OpenAPI 3.1 |
+| `GET/POST /v1/banks`, `DELETE /v1/banks/{bank}` | банки |
+| `GET /v1/banks/{bank}/stats` | документы по статусам, токены, `oldest_pending_at` |
+| `GET /v1/banks/{bank}/documents` | список документов |
+| `GET/PUT/DELETE /v1/banks/{bank}/documents/{key}` | статус / загрузить / удалить |
+| `POST /v1/banks/{bank}/search` | гибридный поиск |
+| `GET/POST /v1/admin/keys`, `DELETE /v1/admin/keys/{id}` | выдача и отзыв ключей |
+
+Загрузка принимает тело до 10 MiB и Markdown в UTF-8. Тот же `content_hash`
+означает `200` и не трогает очередь; новый текст — `202` и новую ревизию, при
+этом предыдущая остаётся видимой до готовности новой.
+
+Ошибки машиночитаемые — `code`, `message`, `retryable`:
+
+```json
+{"error":{"code":"inference_saturated","message":"очередь inference переполнена","retryable":true}}
+```
+
+`400`/`413`/`422` — ошибка клиента, `401` — нет или отозван ключ, `403` — не
+админская операция под банковским ключом, `404` — нет банка или документа,
+`503` с `retryable: true` — перегрузка (ingest, inference, пул соединений).
 
 ## Тесты
-
-Юнит-тесты не требуют ни PostgreSQL, ни весов модели: inference подменяется
-детерминированным двойником (`src/testing.rs`), одинаковый текст даёт одинаковый
-вектор, общий текст — больший косинус. Этого хватает, чтобы прогнать весь путь
-API → воркер → PostgreSQL → поиск без загрузки 2.2 GB:
 
 ```sh
 cargo test
 ```
 
-Тринадцать приёмочных тестов (`src/acceptance.rs`) работают против реального
-PostgreSQL с pgvector и проверяют то, что в бою ломается молча: миграции,
-конкурентный claim двух воркеров, протухший lease, видимость по
-`active_generation`, изоляцию банков, исчерпание попыток, отказы на границах.
-Они сериализованы между собой, потому что база у них одна. Тот же контейнер
-используется локально и в CI:
+Юнит-тесты не требуют ни PostgreSQL, ни весов: inference подменяется
+детерминированным двойником. Приёмочные тесты работают против реального
+PostgreSQL и проверяют конкурентный claim, протухший lease, видимость по
+`active_generation`, изоляцию банков и границы:
 
 ```sh
 docker compose -f compose.test.yaml up -d --wait
@@ -260,14 +255,4 @@ MNEMO_TEST_DATABASE_URL=postgres://mnemo:mnemo@127.0.0.1:55432/mnemo_test cargo 
 docker compose -f compose.test.yaml down -v
 ```
 
-Без `MNEMO_TEST_DATABASE_URL` приёмочные тесты пропускаются, а не падают —
-поэтому `cargo test` на голой машине проходит целиком. CI дополнительно
-проверяет `cargo fmt --check` и `cargo clippy --all-targets -- -D warnings`.
-
-## Ловушка FTS
-
-`websearch_to_tsquery` соединяет слова через `&`, а не `|`:
-`«how to add a standby node»` → `'how' & 'to' & 'add' & 'standby' & 'node'`.
-Длинный вопрос почти не проходит в lexical-веть — её реальный вклад это
-2–3 значимых слова и идентификаторы. Поэтому основной сигнал даёт dense,
-а FTS добавляет точные совпадения по именам параметров, метрикам и кодам.
+Без `MNEMO_TEST_DATABASE_URL` приёмочные тесты пропускаются.

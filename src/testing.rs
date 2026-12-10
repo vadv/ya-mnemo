@@ -150,10 +150,146 @@ impl crate::infer::Embedder for CountingFake {
     }
 }
 
-/// Подъём сервиса без модели: пул, миграции, executor с [`Fake`] и воркер.
-/// HTTP-слушателя нет — тесты ходят в роутер через `tower::ServiceExt::oneshot`.
-/// Подъём сервиса без модели: пул, миграции, executor с данным двойником и
-/// воркер. HTTP-слушателя нет — тесты дёргают роутер через `oneshot`.
+/// Выданный ключ: полный ключ виден один раз, дальше только id.
+pub struct BankKey {
+    pub key: String,
+    pub key_id: String,
+}
+
+/// Тестовый сервис: состояние, роутер и админский ключ.
+///
+/// Тест дёргает HTTP-роутер, а не внутренние функции: и auth-слой попадает в
+/// проверку, как в проде.
+pub struct TestApp {
+    pub state: Arc<crate::service::AppState>,
+    app: axum::Router,
+    pub admin_key: String,
+}
+
+impl TestApp {
+    /// Полный запрос с админским ключом: для редких случаев, когда готовых
+    /// хелперов не хватает.
+    pub async fn send(
+        &self,
+        req: axum::http::Request<axum::body::Body>,
+    ) -> axum::response::Response {
+        self.app.clone().oneshot(req).await.unwrap()
+    }
+
+    fn req(
+        &self,
+        method: &str,
+        uri: &str,
+        body: Option<String>,
+        with_key: bool,
+    ) -> axum::http::Request<axum::body::Body> {
+        let mut b = axum::http::Request::builder().method(method).uri(uri);
+        if let Some(h) = b.headers_mut() {
+            h.insert(
+                axum::http::header::CONTENT_TYPE,
+                "application/json".parse().unwrap(),
+            );
+            if with_key {
+                h.insert(
+                    axum::http::header::AUTHORIZATION,
+                    format!("Bearer {}", self.admin_key).parse().unwrap(),
+                );
+            }
+        }
+        b.body(axum::body::Body::from(body.unwrap_or_default()))
+            .unwrap()
+    }
+
+    /// Загрузка документа: 202 при постановке в очередь.
+    pub async fn upload(&self, bank: &str, key: &str, md: &str) -> axum::http::StatusCode {
+        let req = self.req(
+            "PUT",
+            &format!("/v1/banks/{bank}/documents/{key}"),
+            Some(md.to_string()),
+            true,
+        );
+        self.send(req).await.status()
+    }
+
+    pub async fn post_json(&self, uri: &str, body: &str) -> (axum::http::StatusCode, String) {
+        let req = self.req("POST", uri, Some(body.to_string()), true);
+        self.parsed(self.send(req).await).await
+    }
+
+    pub async fn get_json(&self, uri: &str) -> (axum::http::StatusCode, String) {
+        let req = self.req("GET", uri, None, true);
+        self.parsed(self.send(req).await).await
+    }
+
+    pub async fn delete_doc(&self, bank: &str, key: &str) -> axum::http::StatusCode {
+        let req = self.req(
+            "DELETE",
+            &format!("/v1/banks/{bank}/documents/{key}"),
+            None,
+            true,
+        );
+        self.send(req).await.status()
+    }
+
+    /// Тот же сервис, но под другим ключом.
+    ///
+    /// Изоляция по банкам и отзыв проверяются без дублирования хелперов:
+    /// клон дешёвый, роутер и состояние разделяются.
+    pub fn as_key(&self, key: &str) -> TestApp {
+        TestApp {
+            state: self.state.clone(),
+            app: self.app.clone(),
+            admin_key: key.to_string(),
+        }
+    }
+
+    pub async fn parsed(&self, resp: axum::response::Response) -> (axum::http::StatusCode, String) {
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, String::from_utf8_lossy(&bytes).to_string())
+    }
+
+    /// Создание банка админским ключом: с removal автосоздания это
+    /// единственная дорога к новому банку.
+    pub async fn create_bank(&self, bank: &str) -> axum::http::StatusCode {
+        self.post_json("/v1/banks", &format!("{{\"key\":\"{bank}\"}}"))
+            .await
+            .0
+    }
+
+    /// Банковский ключ для уже созданного банка: полный ключ и его id.
+    pub async fn bank_key(&self, bank: &str, label: &str) -> BankKey {
+        let (status, body) = self
+            .post_json(
+                "/v1/admin/keys",
+                &format!("{{\"scope\":\"bank\",\"bank\":\"{bank}\",\"label\":\"{label}\"}}"),
+            )
+            .await;
+        assert_eq!(
+            status,
+            axum::http::StatusCode::CREATED,
+            "ключ не выдан: {body}"
+        );
+        let v = serde_json::from_str::<serde_json::Value>(&body).unwrap();
+        BankKey {
+            key: v
+                .get("key")
+                .and_then(|x| x.as_str())
+                .expect("нет полного ключа")
+                .to_string(),
+            key_id: v
+                .get("key_id")
+                .and_then(|x| x.as_str())
+                .expect("нет key_id")
+                .to_string(),
+        }
+    }
+}
+
+/// Подъём сервиса без модели: пул, миграции, executor с данным двойником,
+/// воркер и админский ключ. HTTP-слушателя нет — тесты дёргают роутер.
 ///
 /// База очищается перед стартом: приёмочные тесты работают с одной базой,
 /// и следы предыдущего теста были бы неожиданными.
@@ -161,24 +297,21 @@ pub async fn boot_with(
     db_url: &str,
     embedder: Arc<dyn crate::infer::Embedder>,
     max_pending: usize,
-) -> anyhow::Result<Arc<crate::service::AppState>> {
+) -> anyhow::Result<TestApp> {
     use deadpool_postgres::{Config as PgConfig, Runtime};
     use tokio_postgres::NoTls;
-
     // Миграции — через отдельное соединение: advisory lock сессионный.
     // Порядок важен: на совсем пустой базе truncate ещё не чему делать,
     // поэтому сначала миграции, и только потом очистка.
     let mut boot = crate::migrate::connect_raw(db_url).await?;
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("sql/migrations");
     crate::migrate::apply(&mut boot, &dir).await?;
-    boot.batch_execute("truncate chunks, documents, banks restart identity cascade")
+    boot.batch_execute("truncate chunks, documents, banks, api_keys restart identity cascade")
         .await?;
     drop(boot);
-
     let mut pg = PgConfig::new();
     pg.url = Some(db_url.to_string());
     let db = pg.create_pool(Some(Runtime::Tokio1), NoTls)?;
-
     let state = Arc::new(crate::service::AppState {
         db,
         // TTL ноль: выгрузка весов не должна влиять на приёмочные тесты.
@@ -192,12 +325,30 @@ pub async fn boot_with(
         started_at: std::time::Instant::now(),
         requests: std::sync::atomic::AtomicU64::new(0),
     });
+    // Админский ключ — как в проде: только через CLI, в тесте тем же кодом.
+    let admin_key = crate::auth::generate();
+    state
+        .client()
+        .await?
+        .execute(
+            "insert into api_keys (prefix, hash, scope, label) values ($1, $2, 'admin', 'test')",
+            &[
+                &crate::auth::prefix_of(&admin_key),
+                &crate::auth::hash(&admin_key),
+            ],
+        )
+        .await?;
     crate::worker::spawn(state.clone());
-    Ok(state)
+    let app = crate::api::router(state.clone());
+    Ok(TestApp {
+        state,
+        app,
+        admin_key,
+    })
 }
 
 /// Тот же [`boot_with`], но с детерминированным [`Fake`] вместо модели.
-pub async fn boot_without_model(db_url: &str) -> anyhow::Result<Arc<crate::service::AppState>> {
+pub async fn boot_without_model(db_url: &str) -> anyhow::Result<TestApp> {
     boot_with(db_url, Arc::new(Fake::new()), 1000).await
 }
 
@@ -241,67 +392,7 @@ pub async fn wait_ready(
     }
 }
 
-// ── HTTP-хелперы для приёмочных тестов ───────────────────────────────────────
-//
-// Одни и те же для e2e и acceptance: тест дёргает роутер, а не внутренний API.
-
 use tower::ServiceExt as _;
-
-/// Загрузка документа через HTTP-роутер так же, как это делает клиент.
-pub async fn upload(app: &axum::Router, bank: &str, key: &str, md: &str) -> axum::http::StatusCode {
-    let req = axum::http::Request::builder()
-        .method("PUT")
-        .uri(format!("/v1/banks/{bank}/documents/{key}"))
-        .header("content-type", "text/markdown")
-        .body(axum::body::Body::from(md.to_string()))
-        .unwrap();
-    app.clone().oneshot(req).await.unwrap().status()
-}
-
-/// POST с JSON-телом: поиск и другие эндпоинты с телом.
-pub async fn post_json(
-    app: &axum::Router,
-    uri: &str,
-    body: &str,
-) -> (axum::http::StatusCode, String) {
-    let req = axum::http::Request::builder()
-        .method("POST")
-        .uri(uri)
-        .header("content-type", "application/json")
-        .body(axum::body::Body::from(body.to_string()))
-        .unwrap();
-    let resp = app.clone().oneshot(req).await.unwrap();
-    let status = resp.status();
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    (status, String::from_utf8_lossy(&bytes).to_string())
-}
-
-/// GET без тела: коды и машиночитаемые ошибки смотрим тоже через роутер.
-pub async fn get_json(app: &axum::Router, uri: &str) -> (axum::http::StatusCode, String) {
-    let req = axum::http::Request::builder()
-        .method("GET")
-        .uri(uri)
-        .body(axum::body::Body::empty())
-        .unwrap();
-    let resp = app.clone().oneshot(req).await.unwrap();
-    let status = resp.status();
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    (status, String::from_utf8_lossy(&bytes).to_string())
-}
-
-/// Удаление документа.
-pub async fn delete_doc(app: &axum::Router, bank: &str, key: &str) -> axum::http::StatusCode {
-    let req = axum::http::Request::builder()
-        .method("DELETE")
-        .uri(format!("/v1/banks/{bank}/documents/{key}"))
-        .body(axum::body::Body::empty())
-        .unwrap();
-    app.clone().oneshot(req).await.unwrap().status()
-}
 
 pub fn sha256(v: &str) -> String {
     format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(v.as_bytes()))

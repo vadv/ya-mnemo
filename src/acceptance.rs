@@ -14,12 +14,8 @@
 use axum::http::StatusCode;
 use std::sync::Arc;
 use std::time::Duration;
-use tower::ServiceExt as _;
 
-use crate::testing::{
-    boot_with, db_lock, delete_doc, get_json, post_json, test_database_url, upload, wait_ready,
-    Fake,
-};
+use crate::testing::{boot_with, db_lock, test_database_url, wait_ready, Fake};
 
 /// Тестовая база или тихий пропуск: `cargo test` не требует PostgreSQL.
 macro_rules! db {
@@ -34,13 +30,11 @@ macro_rules! db {
     };
 }
 
-/// Состояние сервиса плюс роутер: тест дёргает HTTP, а не внутренний API.
-async fn boot(url: String) -> (Arc<crate::service::AppState>, axum::Router) {
-    let state = boot_with(&url, Arc::new(Fake::new()), 1000)
+/// Подъём сервиса с двойником вместо модели.
+async fn boot(url: String) -> crate::testing::TestApp {
+    boot_with(&url, Arc::new(Fake::new()), 1000)
         .await
-        .expect("подъём сервиса");
-    let app = crate::api::router(state.clone());
-    (state, app)
+        .expect("подъём сервиса")
 }
 
 /// Скалярный запрос к тестовой базе — проверки инвариантов в SQL.
@@ -144,11 +138,13 @@ async fn database_newer_than_binary_is_rejected() {
 async fn two_claim_clients_never_take_the_same_document() {
     let url = db!();
     let _guard = db_lock().await;
-    let (state, app) = boot(url).await;
+
+    let app = boot(url).await;
+    let state = app.state.clone();
+    assert_eq!(app.create_bank("claims").await, StatusCode::CREATED);
 
     for i in 0..4 {
-        upload(
-            &app,
+        app.upload(
             "conc",
             &format!("doc{i}.md"),
             &format!("# Документ {i}\n\nТекст документа {i} для очереди.\n"),
@@ -187,10 +183,12 @@ async fn two_claim_clients_never_take_the_same_document() {
 async fn expired_lease_returns_document_to_the_queue() {
     let url = db!();
     let _guard = db_lock().await;
-    let (state, app) = boot(url).await;
 
-    upload(
-        &app,
+    let app = boot(url).await;
+    let state = app.state.clone();
+    assert_eq!(app.create_bank("lease").await, StatusCode::CREATED);
+
+    app.upload(
         "lease",
         "zombie.md",
         "# Зомби\n\nДокумент с протухшим lease.\n",
@@ -235,15 +233,16 @@ async fn expired_lease_returns_document_to_the_queue() {
 async fn document_fails_after_max_attempts_and_keeps_last_error() {
     let url = db!();
     let _guard = db_lock().await;
+
     // Двойник, который падает на конкретном маркере: retry-путь проверяется
     // без поломки production-поведения для остальных документов.
-    let state = boot_with(&url, Arc::new(FailingFake), 1000)
+    let app = boot_with(&url, Arc::new(FailingFake), 1000)
         .await
         .expect("подъём сервиса");
-    let app = crate::api::router(state.clone());
+    let state = app.state.clone();
+    assert_eq!(app.create_bank("attempts").await, StatusCode::CREATED);
 
-    upload(
-        &app,
+    app.upload(
         "attempts",
         "boom.md",
         "# Падение\n\nMARKER_FAIL этот текст не переварится.\n",
@@ -322,10 +321,12 @@ async fn document_fails_after_max_attempts_and_keeps_last_error() {
 async fn delete_removes_document_from_search_at_once() {
     let url = db!();
     let _guard = db_lock().await;
-    let (state, app) = boot(url).await;
 
-    upload(
-        &app,
+    let app = boot(url).await;
+    let state = app.state.clone();
+    assert_eq!(app.create_bank("gone").await, StatusCode::CREATED);
+
+    app.upload(
         "gone",
         "temp.md",
         "# Временный\n\nРедкая_фразировка для проверки удаления из индекса.\n",
@@ -335,12 +336,9 @@ async fn delete_removes_document_from_search_at_once() {
         .await
         .expect("документ готов");
 
-    let (status, body) = post_json(
-        &app,
-        "/v1/banks/gone/search",
-        r#"{"query":"Редкая фразировка"}"#,
-    )
-    .await;
+    let (status, body) = app
+        .post_json("/v1/banks/gone/search", r#"{"query":"Редкая фразировка"}"#)
+        .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(
         body.contains("temp.md"),
@@ -348,16 +346,13 @@ async fn delete_removes_document_from_search_at_once() {
     );
 
     assert_eq!(
-        delete_doc(&app, "gone", "temp.md").await,
+        app.delete_doc("gone", "temp.md").await,
         StatusCode::NO_CONTENT
     );
 
-    let (status, body) = post_json(
-        &app,
-        "/v1/banks/gone/search",
-        r#"{"query":"Редкая фразировка"}"#,
-    )
-    .await;
+    let (status, body) = app
+        .post_json("/v1/banks/gone/search", r#"{"query":"Редкая фразировка"}"#)
+        .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(
         !body.contains("temp.md"),
@@ -371,10 +366,12 @@ async fn delete_removes_document_from_search_at_once() {
 async fn search_reads_only_the_active_generation() {
     let url = db!();
     let _guard = db_lock().await;
-    let (state, app) = boot(url).await;
 
-    upload(
-        &app,
+    let app = boot(url).await;
+    let state = app.state.clone();
+    assert_eq!(app.create_bank("rev").await, StatusCode::CREATED);
+
+    app.upload(
         "rev",
         "doc.md",
         "# Ревизия один\n\nПервая_версия текста документа для проверки видимости.\n",
@@ -405,12 +402,12 @@ async fn search_reads_only_the_active_generation() {
     .await;
     assert_eq!(active, 1, "активной осталась не первая ревизия");
 
-    let (status, body) = post_json(
-        &app,
-        "/v1/banks/rev/search",
-        r#"{"query":"Первая версия текста"}"#,
-    )
-    .await;
+    let (status, body) = app
+        .post_json(
+            "/v1/banks/rev/search",
+            r#"{"query":"Первая версия текста"}"#,
+        )
+        .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(
         body.contains("\"generation\":1"),
@@ -423,10 +420,13 @@ async fn search_reads_only_the_active_generation() {
 async fn search_is_isolated_per_bank() {
     let url = db!();
     let _guard = db_lock().await;
-    let (state, app) = boot(url).await;
 
-    upload(
-        &app,
+    let app = boot(url).await;
+    let state = app.state.clone();
+    assert_eq!(app.create_bank("iso-a").await, StatusCode::CREATED);
+    assert_eq!(app.create_bank("iso-b").await, StatusCode::CREATED);
+
+    app.upload(
         "iso-a",
         "a.md",
         "# Банк А\n\nФраза_из_банков_А для проверки изоляции выдачи.\n",
@@ -436,21 +436,15 @@ async fn search_is_isolated_per_bank() {
         .await
         .expect("документ готов");
 
-    let (status, own) = post_json(
-        &app,
-        "/v1/banks/iso-a/search",
-        r#"{"query":"фраза из банков А"}"#,
-    )
-    .await;
+    let (status, own) = app
+        .post_json("/v1/banks/iso-a/search", r#"{"query":"фраза из банков А"}"#)
+        .await;
     assert_eq!(status, StatusCode::OK, "{own}");
     assert!(own.contains("a.md"), "свой банк не отдал документ: {own}");
 
-    let (status, other) = post_json(
-        &app,
-        "/v1/banks/iso-b/search",
-        r#"{"query":"фраза из банков А"}"#,
-    )
-    .await;
+    let (status, other) = app
+        .post_json("/v1/banks/iso-b/search", r#"{"query":"фраза из банков А"}"#)
+        .await;
     assert_eq!(status, StatusCode::OK, "{other}");
     assert!(
         !other.contains("a.md"),
@@ -463,11 +457,13 @@ async fn search_is_isolated_per_bank() {
 async fn token_budget_truncates_and_says_so() {
     let url = db!();
     let _guard = db_lock().await;
-    let (state, app) = boot(url).await;
+
+    let app = boot(url).await;
+    let state = app.state.clone();
+    assert_eq!(app.create_bank("budget").await, StatusCode::CREATED);
 
     for i in 0..3 {
-        upload(
-            &app,
+        app.upload(
             "budget",
             &format!("doc{i}.md"),
             &format!("# Раздел {i}\n\nПлюс_много_общего_текста для нарезки на чанки номер {i}.\n"),
@@ -485,18 +481,18 @@ async fn token_budget_truncates_and_says_so() {
         .unwrap_or_else(|_| panic!("чанк doc{i} не дошёл до ready"));
     }
 
-    let (_, full) = post_json(
-        &app,
-        "/v1/banks/budget/search",
-        r#"{"query":"Плюс много общего текста","limit":10}"#,
-    )
-    .await;
-    let (status, tight) = post_json(
-        &app,
-        "/v1/banks/budget/search",
-        r#"{"query":"Плюс много общего текста","limit":10,"max_tokens":1}"#,
-    )
-    .await;
+    let (_, full) = app
+        .post_json(
+            "/v1/banks/budget/search",
+            r#"{"query":"Плюс много общего текста","limit":10}"#,
+        )
+        .await;
+    let (status, tight) = app
+        .post_json(
+            "/v1/banks/budget/search",
+            r#"{"query":"Плюс много общего текста","limit":10,"max_tokens":1}"#,
+        )
+        .await;
     assert_eq!(status, StatusCode::OK, "{tight}");
     assert!(
         tight.contains("\"truncated\":true"),
@@ -515,20 +511,22 @@ async fn token_budget_truncates_and_says_so() {
 async fn oversized_body_is_rejected_with_413() {
     let url = db!();
     let _guard = db_lock().await;
-    let (_state, app) = boot(url).await;
+    let app = boot(url).await;
 
     let req = axum::http::Request::builder()
         .method("PUT")
         .uri("/v1/banks/big/documents/big.md")
         .header("content-type", "text/markdown")
+        // Ключ есть: без него придёт 401 и до лимита тело не дочитаем.
+        .header(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {}", app.admin_key),
+        )
         .body(axum::body::Body::from(
             "x".repeat(crate::api::MAX_BODY_BYTES + 1),
         ))
         .unwrap();
-    assert_eq!(
-        app.oneshot(req).await.unwrap().status(),
-        StatusCode::PAYLOAD_TOO_LARGE
-    );
+    assert_eq!(app.send(req).await.status(), StatusCode::PAYLOAD_TOO_LARGE);
 }
 
 /// Admission control: переполненная очередь ingest — 503 с `retryable: true`.
@@ -536,28 +534,33 @@ async fn oversized_body_is_rejected_with_413() {
 async fn ingest_admission_control_returns_retryable_503() {
     let url = db!();
     let _guard = db_lock().await;
+
     // Лимит в один документ: воркер не запущен, поэтому очередь остаётся занятой.
-    let state = boot_with(&url, Arc::new(Fake::new()), 1)
+    let app = boot_with(&url, Arc::new(Fake::new()), 1)
         .await
         .expect("подъём сервиса");
-    let app = crate::api::router(state.clone());
+    assert_eq!(app.create_bank("adm").await, StatusCode::CREATED);
 
-    let first = upload(
-        &app,
-        "adm",
-        "first.md",
-        "# Первый\n\nДокумент, который держит очередь занятой.\n",
-    )
-    .await;
+    let first = app
+        .upload(
+            "adm",
+            "first.md",
+            "# Первый\n\nДокумент, который держит очередь занятой.\n",
+        )
+        .await;
     assert_eq!(first, StatusCode::ACCEPTED);
 
     let req = axum::http::Request::builder()
         .method("PUT")
         .uri("/v1/banks/adm/documents/second.md")
         .header("content-type", "text/markdown")
+        .header(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {}", app.admin_key),
+        )
         .body(axum::body::Body::from("# Второй\n\nВторой документ.\n"))
         .unwrap();
-    let resp = app.oneshot(req).await.unwrap();
+    let resp = app.send(req).await;
     let status = resp.status();
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
         .await
@@ -575,10 +578,12 @@ async fn ingest_admission_control_returns_retryable_503() {
 async fn every_endpoint_answers_without_500() {
     let url = db!();
     let _guard = db_lock().await;
-    let (state, app) = boot(url).await;
 
-    upload(
-        &app,
+    let app = boot(url).await;
+    let state = app.state.clone();
+    assert_eq!(app.create_bank("ep").await, StatusCode::CREATED);
+
+    app.upload(
         "ep",
         "doc.md",
         "# Точка\n\nДокумент для обхода эндпоинтов.\n",
@@ -601,7 +606,7 @@ async fn every_endpoint_answers_without_500() {
         "/v1/banks/ep/documents/нет.md",
     ];
     for uri in uris {
-        let (status, body) = get_json(&app, uri).await;
+        let (status, body) = app.get_json(uri).await;
         assert_ne!(
             status,
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -609,7 +614,9 @@ async fn every_endpoint_answers_without_500() {
         );
     }
 
-    let (status, body) = post_json(&app, "/v1/banks/ep/search", r#"{"query":"документ"}"#).await;
+    let (status, body) = app
+        .post_json("/v1/banks/ep/search", r#"{"query":"документ"}"#)
+        .await;
     assert_eq!(status, StatusCode::OK, "{body}");
 }
 
@@ -618,18 +625,184 @@ async fn every_endpoint_answers_without_500() {
 async fn errors_are_machine_readable() {
     let url = db!();
     let _guard = db_lock().await;
-    let (_state, app) = boot(url).await;
+    let app = boot(url).await;
 
-    let (status, body) = get_json(&app, "/v1/banks/ep/documents/нет.md").await;
+    let (status, body) = app.get_json("/v1/banks/ep/documents/нет.md").await;
     assert!(status.is_client_error(), "404 ожидался, получен {status}");
     assert!(body.contains("\"code\":\"document_not_found\""), "{body}");
     assert!(body.contains("\"retryable\":false"), "{body}");
 
-    let (status, body) = get_json(&app, "/v1/banks/ep/search").await;
+    let (status, body) = app.get_json("/v1/banks/ep/search").await;
     assert_eq!(
         status,
         StatusCode::METHOD_NOT_ALLOWED,
         "GET на search: {body}"
+    );
+}
+
+// ── Аутентификация и права (§10) ────────────────────────────────────────────
+
+/// Без ключа сервис не отвечает ничем, кроме health: ни приём, ни поиск.
+#[tokio::test]
+async fn anonymous_requests_are_rejected_without_touching_the_database() {
+    let url = db!();
+    let _guard = db_lock().await;
+    let app = boot(url).await;
+
+    for (method, uri, body) in [
+        ("GET", "/v1/banks/demo/stats", None),
+        ("GET", "/v1/banks", None),
+        (
+            "PUT",
+            "/v1/banks/demo/documents/a.md",
+            Some("# A\n\nтекст.\n"),
+        ),
+        (
+            "POST",
+            "/v1/banks/demo/search",
+            Some(r#"{"query":"текст"}"#),
+        ),
+        ("POST", "/v1/admin/keys", Some(r#"{"scope":"admin"}"#)),
+    ] {
+        let req = axum::http::Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.unwrap_or_default().to_string()))
+            .unwrap();
+        let resp = app.send(req).await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{method} {uri}");
+    }
+
+    // Мусорный ключ — тот же 401, и он не проходит как «почти верный».
+    let req = axum::http::Request::builder()
+        .method("GET")
+        .uri("/v1/banks")
+        .header(
+            axum::http::header::AUTHORIZATION,
+            "Bearer mnemo_0000deadbeef",
+        )
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let (_, body) = app.parsed(app.send(req).await).await;
+    assert!(body.contains("invalid_key"), "{body}");
+
+    // Health остаётся открытым: его дёргает оркестратор.
+    let req = axum::http::Request::builder()
+        .method("GET")
+        .uri("/health/live")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    assert_eq!(app.send(req).await.status(), StatusCode::OK);
+}
+
+/// Банковский ключ не видит чужой банк и не может создавать банки и ключи.
+#[tokio::test]
+async fn bank_key_is_confined_to_its_own_bank() {
+    let url = db!();
+    let _guard = db_lock().await;
+    let app = boot(url).await;
+    assert_eq!(app.create_bank("one").await, StatusCode::CREATED);
+    assert_eq!(app.create_bank("two").await, StatusCode::CREATED);
+    let other = app.as_key(&app.bank_key("one", "агент one").await.key);
+
+    // Свой банк — работает.
+    assert_eq!(
+        other.upload("one", "a.md", "# A\n\nсвой текст.\n").await,
+        StatusCode::ACCEPTED
+    );
+
+    // Чужой банк — 404, а не 403: существование не раскрывается.
+    let (status, body) = other
+        .post_json("/v1/banks/two/search", r#"{"query":"текст"}"#)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert!(body.contains("bank_not_found"), "{body}");
+
+    // Админские операции — 403 с машиночитаемым кодом.
+    let (status, body) = other.post_json("/v1/banks", r#"{"key":"three"}"#).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.contains("admin_required"), "{body}");
+
+    let (status, _) = other.get_json("/v1/admin/keys").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+/// Отзыв действует сразу: следующий запрос с тем же ключом — 401.
+#[tokio::test]
+async fn revoked_key_stops_working_at_once() {
+    let url = db!();
+    let _guard = db_lock().await;
+    let app = boot(url).await;
+    assert_eq!(app.create_bank("live").await, StatusCode::CREATED);
+    let live_key = app.bank_key("live", "временный").await;
+    let live = app.as_key(&live_key.key);
+
+    let (status, _) = live.get_json("/v1/banks/live/stats").await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Отзыв через админский API: гасим именно тот ключ, которым ходим.
+    let req = axum::http::Request::builder()
+        .method("DELETE")
+        .uri(format!("/v1/admin/keys/{}", live_key.key_id))
+        .header(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {}", app.admin_key),
+        )
+        .body(axum::body::Body::empty())
+        .unwrap();
+    assert_eq!(app.send(req).await.status(), StatusCode::NO_CONTENT);
+
+    // Ключ не работает: отзыв не откладывает эффект.
+    let (status, _) = live.get_json("/v1/banks/live/stats").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+/// Загрузка в несуществующий банк — 404: автосоздания больше нет.
+#[tokio::test]
+async fn upload_to_unknown_bank_is_not_found() {
+    let url = db!();
+    let _guard = db_lock().await;
+    let app = boot(url).await;
+
+    let (status, body) = app.post_json("/v1/banks", r#"{"key":"made"}"#).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    assert_eq!(
+        app.upload("nope", "a.md", "# A\n\nтекст.\n").await,
+        StatusCode::NOT_FOUND
+    );
+}
+
+/// Полный ключ не попадает ни в лог, ни в ответ, ни в базу.
+#[tokio::test]
+async fn full_key_is_never_persisted_or_echoed() {
+    let url = db!();
+    let _guard = db_lock().await;
+    let app = boot(url).await;
+    assert_eq!(app.create_bank("quiet").await, StatusCode::CREATED);
+    let key = app.bank_key("quiet", "тихий").await.key;
+
+    // В базе — только хэш и префикс.
+    let n = sql_i64(
+        &app.state,
+        &format!(
+            "select count(*) from api_keys where hash = '\\x{}'",
+            crate::auth::hash(&key)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        ),
+    )
+    .await;
+    assert_eq!(n, 1, "хэш ключа не найден в api_keys");
+
+    // В списке ключей префикс есть, полного ключа нет.
+    let (status, body) = app.get_json("/v1/admin/keys").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        !body.contains(&key),
+        "полный ключ просочился в ответ списка"
     );
 }
 

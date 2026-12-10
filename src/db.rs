@@ -36,18 +36,25 @@ pub struct ChunkRow<'a> {
 ///
 /// `active_generation` не трогается — поиску остаётся видимой предыдущая
 /// готовая ревизия.
+/// Существует ли банк. Автосоздания больше нет: загрузка в несуществующий
+/// банк — 404, а не новый банк от опечатки в пути.
+pub async fn bank_exists(client: &mut Client, bank: &str) -> anyhow::Result<bool> {
+    Ok(client
+        .query_opt("select 1 from banks where key = $1", &[&bank])
+        .await?
+        .is_some())
+}
+
 pub async fn begin_document(client: &mut Client, doc: &NewDocument<'_>) -> anyhow::Result<DocRef> {
     let t = crate::obs::start("db_begin_document");
     let out = async {
+        // Банк обязан существовать: его создаёт админ (§10). Автосоздание
+        // здесь означало бы, что любой ключ пишет в неограниченное число
+        // новых банков, а «список банков» превращался в мусор от опечаток.
         let bank: i64 = client
-            .query_one(
-                "insert into banks (key) values ($1)
-                 on conflict (key) do update set key = excluded.key
-                 returning id",
-                &[&doc.bank],
-            )
+            .query_one("select id from banks where key = $1", &[&doc.bank])
             .await
-            .context("создание банка")?
+            .with_context(|| format!("банк {} не найден", doc.bank))?
             .get(0);
 
         client
