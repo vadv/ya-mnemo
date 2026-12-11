@@ -5,6 +5,12 @@
 //! пользователю достаточно ключа. Приоритет у каждого поля свой: флаг →
 //! переменная окружения → файл.
 
+pub mod admin;
+pub mod diag;
+pub mod help;
+pub mod ingest;
+pub mod search;
+
 use std::path::PathBuf;
 
 #[derive(Debug, Default)]
