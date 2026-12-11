@@ -236,8 +236,7 @@ mod tests {
     fn positional_forms_of_bank_and_dir() {
         // парсер не принимает пустые позиционные: BANK [DIR] разбирается по признаку пути
         // пустая строка как первый аргумент — ошибка использования, не пустой банк
-        let o = Opts::parse("install-ext", &args(&[""])).unwrap();
-        assert!(o.positional.is_empty());
+        assert!(Opts::parse("install-ext", &args(&[""])).is_err(), "пустой аргумент — ошибка использования");
         // BANK DIR: директория определяется по признаку пути
         assert!(looks_like_path("~/Projects/chat"));
         assert!(looks_like_path("./sub"));

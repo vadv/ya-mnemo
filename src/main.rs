@@ -193,6 +193,10 @@ impl Opts {
                 "--url" => o.url = Some(value()?),
                 "--key" => o.key = Some(value()?),
                 "--json" => o.json = true,
+                _ if a.is_empty() => {
+                    // пустой позиционный — ошибка использования, а не «банк с пустым именем»
+                    return Err(format!("пустой аргумент команды {cmd}"));
+                }
                 _ => o.positional.push(a.clone()),
             }
         }
