@@ -1,10 +1,10 @@
 //! Установка pi-расширения в репозиторий: файлы зашиты в бинарник, ключ и
 //! секрет `.pi/mnemo.json` (600) готовятся через API.
 //!
-//! Хватает ключа банка: он проверяется и пишется в конфиг как есть. Админ-ключ
-//! идёт дальше — создаёт банк, если его нет, и выдаёт банковский ключ; сам
-//! админ-ключ в репозиторий не попадает. Повторный запуск идемпотентен: файлы
-//! обновляются, валидный конфиг с тем же банком сохраняется (ключ не плодится).
+//! Если `.pi/mnemo.json` уже есть, обновляются только файлы: банк и ключ
+//! берутся из него, конфиг CLI не участвует. Перевыпуск ключа и смена банка —
+//! только с явным `--bank`; тогда хватает ключа банка, а админ-ключ ещё и создаёт
+//! банк, если его нет, и выдаёт банковский ключ, сам в репозиторий не попадая.
 
 use crate::{cli, render, Opts};
 use std::path::{Path, PathBuf};
@@ -14,106 +14,131 @@ use std::path::{Path, PathBuf};
 const EXT_TS: &str = include_str!("../../pi-extension/index.ts");
 const SKILL_MD: &str = include_str!("../../pi-extension/SKILL.md");
 
+/// Что делает запуск: обновить файлы или подключить заново.
+#[derive(Debug, PartialEq)]
+enum Mode {
+    /// Конфиг уже есть, банк не назван явно: трогаем только файлы.
+    Refresh,
+    /// Ключ и конфиг пишутся заново.
+    Provision,
+}
+
+/// Существующий конфиг — источник банка: обновление файлов не меняет банк и не
+/// выпускает ключ, даже если в конфиге CLI записан другой банк.
+fn mode(existing: bool, explicit_bank: bool) -> Mode {
+    if existing && !explicit_bank {
+        Mode::Refresh
+    } else {
+        Mode::Provision
+    }
+}
+
 pub async fn cmd(o: &Opts) -> anyhow::Result<()> {
     let root = resolve_root(o.positional.first().map(String::as_str).unwrap_or(""))?;
+    let color = render::decide(o.color);
+    let cfg_path = root.join(".pi/mnemo.json");
+    let existing = std::fs::read_to_string(&cfg_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<ProjectConfig>(&s).ok());
+
+    if mode(existing.is_some(), o.bank.is_some()) == Mode::Refresh {
+        let bank = existing
+            .as_ref()
+            .map(|c| c.bank.as_str())
+            .unwrap_or_default();
+        layout(&root)?;
+        ignore_secret(&root)?;
+        report(
+            &root,
+            &cfg_path,
+            bank,
+            "конфиг не тронут",
+            "сохранён",
+            color,
+        );
+        return Ok(());
+    }
+
     let cred = cli::resolve(o.url.clone(), o.key.clone(), o.bank.clone());
     let bank = cred
         .bank
         .clone()
         .ok_or_else(|| anyhow::anyhow!("нужен банк: --bank B"))?;
-    let color = render::decide(o.color);
-
-    // Валидный конфиг с тем же банком — ключ не выдаём заново и админ не нужен.
-    let cfg_path = root.join(".pi/mnemo.json");
-    let existing = std::fs::read_to_string(&cfg_path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<ProjectConfig>(&s).ok());
-    // Банк из конфига CLI не должен молча переподключать репозиторий к другому
-    // банку (и плодить ключи): смена банка — только явным --bank.
-    if let Some(c) = &existing {
-        if c.bank != bank && o.bank.is_none() {
-            anyhow::bail!(
-                "в {} записан банк {}, а в конфиге CLI — {bank}; сменить банк можно только явным --bank {bank}",
-                cfg_path.display(),
-                c.bank
-            );
-        }
-    }
-    let keep = match &existing {
-        Some(c) if c.bank == bank => {
-            let base = c.base_url.trim_end_matches('/');
-            stats(base, &bank, &c.api_key)
-                .map(|s| s == 200)
-                .unwrap_or(false)
-        }
-        _ => false,
-    };
-
+    let (base, key) = cred.service()?;
+    let base = base.trim_end_matches('/');
+    // /v1/status отдают только админу: 200 — админ-ключ, 403 — ключ банка.
+    let admin = cli::probe(&format!("{base}/v1/status"), key)? == 200;
     let mut bank_status = "уже существует";
-    let mut key_status = "сохранён";
-    if !keep {
-        let (base, key) = cred.service()?;
-        let base = base.trim_end_matches('/');
-        // /v1/status отдают только админу: 200 — админ-ключ, 403 — ключ банка.
-        let admin = cli::probe(&format!("{base}/v1/status"), key)? == 200;
-        match stats(base, &bank, key)? {
-            200 => {}
-            404 if admin => {
-                let (status, _) = cli::call_status(
-                    "POST",
-                    &format!("{base}/v1/banks"),
-                    key,
-                    Some((
-                        "application/json",
-                        serde_json::json!({ "key": bank }).to_string(),
-                    )),
-                )?;
-                bank_status = if status == 201 {
-                    "создан"
-                } else {
-                    "уже существует"
-                };
-            }
-            // Сервер не раскрывает, что именно: чужой банк тоже отдаёт 404.
-            404 => anyhow::bail!(
-                "ключ не подходит к банку {bank} или банка нет; создать банк может админ: mnemo bank create {bank}"
-            ),
-            s => anyhow::bail!("сервис не принял ключ: HTTP {s}"),
-        }
-        let api_key = if admin {
-            let res = cli::call(
+    match stats(base, &bank, key)? {
+        200 => {}
+        404 if admin => {
+            let (status, _) = cli::call_status(
                 "POST",
-                &format!("{base}/v1/admin/keys"),
+                &format!("{base}/v1/banks"),
                 key,
                 Some((
                     "application/json",
-                    serde_json::json!({ "scope": "bank", "bank": bank, "label": "pi-extension" })
-                        .to_string(),
+                    serde_json::json!({ "key": bank }).to_string(),
                 )),
             )?;
-            key_status = "выдан";
-            if existing.is_some() {
-                eprintln!(
-                    "{}",
-                    render::meta(
-                        "прежний ключ банка действует до отзыва: mnemo key list, mnemo key revoke",
-                        color,
-                    )
-                );
-            }
-            res["key"]
-                .as_str()
-                .ok_or_else(|| anyhow::anyhow!("сервис не вернул полный ключ"))?
-                .to_string()
-        } else {
-            key_status = "использован";
-            key.to_string()
-        };
-        write_config(&root, base, &api_key, &bank)?;
+            bank_status = if status == 201 {
+                "создан"
+            } else {
+                "уже существует"
+            };
+        }
+        // Сервер не раскрывает, что именно: чужой банк тоже отдаёт 404.
+        404 => anyhow::bail!(
+            "ключ не подходит к банку {bank} или банка нет; создать банк может админ: mnemo bank create {bank}"
+        ),
+        s => anyhow::bail!("сервис не принял ключ: HTTP {s}"),
     }
-
+    let key_status;
+    let api_key = if admin {
+        let res = cli::call(
+            "POST",
+            &format!("{base}/v1/admin/keys"),
+            key,
+            Some((
+                "application/json",
+                serde_json::json!({ "scope": "bank", "bank": bank, "label": "pi-extension" })
+                    .to_string(),
+            )),
+        )?;
+        key_status = "выдан";
+        if existing.is_some() {
+            eprintln!(
+                "{}",
+                render::meta(
+                    "прежний ключ банка действует до отзыва: mnemo key list, mnemo key revoke",
+                    color,
+                )
+            );
+        }
+        res["key"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("сервис не вернул полный ключ"))?
+            .to_string()
+    } else {
+        key_status = "использован";
+        key.to_string()
+    };
+    write_config(&root, base, &api_key, &bank)?;
     layout(&root)?;
     ignore_secret(&root)?;
+    report(&root, &cfg_path, &bank, bank_status, key_status, color);
+    Ok(())
+}
+
+/// Итог: что где лежит. Подсказка — в stderr, stdout остаётся под grep.
+fn report(
+    root: &Path,
+    cfg_path: &Path,
+    bank: &str,
+    bank_status: &str,
+    key_status: &str,
+    color: bool,
+) {
     println!(
         "{}",
         render::ok(&format!("банк {bank}: {bank_status}"), color)
@@ -134,7 +159,6 @@ pub async fn cmd(o: &Opts) -> anyhow::Result<()> {
         "{}",
         render::meta("перезапустите pi в этом репозитории", color)
     );
-    Ok(())
 }
 
 /// Статус банка по ключу: 200 — ключ подходит; 404 — банка нет или ключ от другого банка.
@@ -145,13 +169,9 @@ fn stats(base: &str, bank: &str, key: &str) -> anyhow::Result<u16> {
     )
 }
 
-/// Форма `.pi/mnemo.json` — как читает расширение (camelCase).
+/// Из `.pi/mnemo.json` нужен только банк: при обновлении файлов конфиг не трогаем.
 #[derive(serde::Deserialize)]
 struct ProjectConfig {
-    #[serde(rename = "baseUrl")]
-    base_url: String,
-    #[serde(rename = "apiKey")]
-    api_key: String,
     bank: String,
 }
 
@@ -246,6 +266,15 @@ mod tests {
         let o = Opts::parse("install-ext", &args(&["/tmp/x", "--bank", "demo"])).unwrap();
         assert_eq!(o.positional, vec!["/tmp/x".to_string()]);
         assert_eq!(o.bank.as_deref(), Some("demo"));
+    }
+
+    #[test]
+    fn existing_config_is_refreshed_unless_bank_is_explicit() {
+        // Обновление файлов не должно зависеть от банка в конфиге CLI.
+        assert_eq!(mode(true, false), Mode::Refresh);
+        // Явный --bank — перевыпуск ключа или смена банка.
+        assert_eq!(mode(true, true), Mode::Provision);
+        assert_eq!(mode(false, false), Mode::Provision);
     }
 
     #[test]
