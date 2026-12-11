@@ -9,6 +9,8 @@
 //! ```text
 //! MNEMO_EVAL_URL=http://host:8090 MNEMO_EVAL_KEY=… MNEMO_EVAL_BANK=arenadata \
 //!   cargo test -- --ignored eval --nocapture
+//!
+//! Другой набор проб — `MNEMO_EVAL_PROBES=eval/probes-llm.tsv`.
 //! ```
 
 #[cfg(test)]
@@ -24,8 +26,9 @@ mod tests {
     }
 
     fn probes() -> Vec<(String, Vec<String>)> {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("eval/probes.tsv");
-        let body = std::fs::read_to_string(&path).expect("eval/probes.tsv");
+        let file = std::env::var("MNEMO_EVAL_PROBES").unwrap_or_else(|_| "eval/probes.tsv".into());
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file);
+        let body = std::fs::read_to_string(&path).expect("файл проб");
         body.lines()
             .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
             .map(|l| {
@@ -62,23 +65,31 @@ mod tests {
         (docs, ms)
     }
 
-    /// Доля ожидаемых документов, попавших в первые k чанков.
+    /// Доля ожидаемых документов, попавших в первые k чанков. Считаются документы,
+    /// а не чанки: два чанка одного документа — одно попадание.
     fn recall(docs: &[String], expected: &[String], k: usize) -> f64 {
-        let found = docs.iter().take(k).filter(|d| expected.contains(d)).count();
-        found as f64 / expected.len() as f64
-    }
-
-    /// nDCG@k с бинарной релевантностью по документам.
-    fn ndcg(docs: &[String], expected: &[String], k: usize) -> f64 {
-        let gain = |i: usize| 1.0 / ((i + 2) as f64).log2();
-        let dcg: f64 = docs
+        let mut hit: Vec<&String> = docs
             .iter()
             .take(k)
-            .enumerate()
-            .filter(|(_, d)| expected.contains(d))
-            .map(|(i, _)| gain(i))
-            // fold с нуля: пустой sum даёт -0.0 и печатается как «-0.00».
-            .fold(0.0, |a, b| a + b);
+            .filter(|d| expected.contains(d))
+            .collect();
+        hit.sort_unstable();
+        hit.dedup();
+        hit.len() as f64 / expected.len() as f64
+    }
+
+    /// nDCG@k с бинарной релевантностью по документам: релевантен только первый
+    /// чанк документа, повторные чанки того же документа выигрыша не дают.
+    fn ndcg(docs: &[String], expected: &[String], k: usize) -> f64 {
+        let gain = |i: usize| 1.0 / ((i + 2) as f64).log2();
+        let mut seen: Vec<&String> = Vec::new();
+        let mut dcg = 0.0;
+        for (i, d) in docs.iter().take(k).enumerate() {
+            if expected.contains(d) && !seen.contains(&d) {
+                seen.push(d);
+                dcg += gain(i);
+            }
+        }
         let idcg: f64 = (0..expected.len().min(k)).map(gain).sum();
         if idcg == 0.0 {
             0.0
@@ -96,10 +107,11 @@ mod tests {
         let probes = probes();
         assert!(!probes.is_empty(), "в eval/probes.tsv нет проб");
         println!(
-            "{:<40} {:>6} {:>6} {:>8} {:>6}",
-            "запрос", "R@5", "R@20", "nDCG@10", "ms"
+            "{:<44} {:>5} {:>6} {:>6} {:>8} {:>6}",
+            "запрос", "pos", "R@5", "R@20", "nDCG@10", "ms"
         );
         let (mut r5, mut r20, mut nd, mut ms) = (0.0, 0.0, 0.0, 0u128);
+        let (mut h1, mut h3) = (0usize, 0usize);
         for (q, expected) in &probes {
             let (docs, t) = search(url, &key, &bank, q);
             let (a, b, c) = (
@@ -107,8 +119,21 @@ mod tests {
                 recall(&docs, expected, 20),
                 ndcg(&docs, expected, 10),
             );
-            let short: String = q.chars().take(40).collect();
-            println!("{short:<40} {a:>6.2} {b:>6.2} {c:>8.2} {t:>6}");
+            // Позиция первого ожидаемого документа: её и считает батарея.
+            let pos = docs
+                .iter()
+                .position(|d| expected.contains(d))
+                .map(|i| i + 1)
+                .unwrap_or(0);
+            h1 += usize::from(pos == 1);
+            h3 += usize::from(pos != 0 && pos <= 3);
+            let short: String = q.chars().take(44).collect();
+            let pos = if pos == 0 {
+                "  -  ".to_string()
+            } else {
+                format!("{pos:>5}")
+            };
+            println!("{short:<44} {pos} {a:>6.2} {b:>6.2} {c:>8.2} {t:>6}");
             r5 += a;
             r20 += b;
             nd += c;
@@ -116,12 +141,18 @@ mod tests {
         }
         let n = probes.len() as f64;
         println!(
-            "{:<40} {:>6.2} {:>6.2} {:>8.2} {:>6}",
+            "{:<44} {:>5} {:>6.2} {:>6.2} {:>8.2} {:>6}",
             "среднее",
+            "",
             r5 / n,
             r20 / n,
             nd / n,
             ms / probes.len() as u128
+        );
+        println!(
+            "hit@1 = {h1}/{}, hit@3 = {h3}/{}",
+            probes.len(),
+            probes.len()
         );
     }
 }

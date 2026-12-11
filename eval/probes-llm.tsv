@@ -1,0 +1,11 @@
+# Пробы банка llm (48 документов, 367 чанков): запрос<TAB>ожидаемый ключ документа.
+# Из батареи mnemo-search-quality-report.md (9 запросов с целью).
+почему обновления Ovis падали на федоре	wiki/ovis-fedora.md
+синхронизация на федору	wiki/fedora-sync.md
+сколько бесплатных токенов в сутки и цена за миллион	wiki/pi-models.md
+почему openai заблокирован в веб-поиске	wiki/web-search.md
+Qwen3.8 27b скорость на M5 Max	wiki/research/qwen38-27b-mac.md
+процедура деплоя локальной LLM на мак llama.cpp	wiki/local-model-deploy.md
+ctx_execute file вне проекта патч CTX_FILE	wiki/context-mode-external-file.md
+how do pi subagents choose models and roles	wiki/pi-subagents.md
+zram-generator zram-size compression-algorithm zstd	wiki/fedora-swap.md
