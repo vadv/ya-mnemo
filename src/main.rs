@@ -42,13 +42,13 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 #[tokio::main]
 async fn main() {
-    obs::init();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (cmd, rest) = args
         .split_first()
         .map(|(c, r)| (c.as_str(), r.to_vec()))
         .unwrap_or(("help", vec![]));
 
+    obs::init(cmd == "serve");
     // Справка и версия есть у любой команды и разбираются до строгих флагов.
     if cmd == "--version" || cmd == "-V" || rest.iter().any(|a| a == "--version" || a == "-V") {
         println!("mnemo {}", env!("CARGO_PKG_VERSION"));

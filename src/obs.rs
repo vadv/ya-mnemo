@@ -2,17 +2,32 @@ use std::time::Instant;
 
 use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
-/// Структурированные JSON-логи (§11 architecture.md). Уровень — `RUST_LOG`.
+/// Логи под потребителя: `serve` — структурированный JSON для мониторинга
+/// (§11 architecture.md), CLI — компактные строки для человека и только warn+:
+/// прогресс команд идёт через eprintln, логи не должны шуметь в терминале.
 ///
 /// Писатель — stderr: stdout остаётся свободным под данные (например,
 /// `mnemo search --json` отдаёт результат в stdout для пайпов).
-pub fn init() {
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("info,mnemo=debug,tokio_postgres=warn"));
-    tracing_subscriber::registry()
-        .with(filter)
-        .with(fmt::layer().json().with_writer(std::io::stderr))
-        .init();
+/// Уровень в обоих режимах перекрывается `RUST_LOG`.
+pub fn init(service: bool) {
+    let default = if service {
+        "info,mnemo=debug,tokio_postgres=warn"
+    } else {
+        "warn"
+    };
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default));
+    let layer = fmt::layer().with_writer(std::io::stderr);
+    if service {
+        tracing_subscriber::registry()
+            .with(filter)
+            .with(layer.json())
+            .init();
+    } else {
+        tracing_subscriber::registry()
+            .with(filter)
+            .with(layer.compact().without_time().with_target(false))
+            .init();
+    }
 }
 
 /// Пофазный таймер старта: каждая фаза логируется с собственной длительностью
@@ -46,7 +61,7 @@ impl Phases {
             phase,
             phase_ms = now.duration_since(self.last).as_millis() as u64,
             since_start_ms = now.duration_since(self.boot).as_millis() as u64,
-            "фаза старта"
+            "фаза старта: {phase}"
         );
         self.last = now;
         self.last_phase = phase;
@@ -78,14 +93,14 @@ impl OpTimer {
     /// Логирует удачу операции.
     pub fn ok(&self) -> u64 {
         let ms = self.elapsed_ms();
-        tracing::info!(op = self.op, elapsed_ms = ms, "операция");
+        tracing::info!(op = self.op, elapsed_ms = ms, "{} завершена", self.op);
         ms
     }
 
     /// Логирует неудачу: дорогих сбоев обычно как раз и не видно в логах.
     pub fn fail(&self, e: &anyhow::Error) -> u64 {
         let ms = self.elapsed_ms();
-        tracing::error!(op = self.op, elapsed_ms = ms, error = %e, "операция неудачна");
+        tracing::error!(op = self.op, elapsed_ms = ms, error = %e, "{} не удалась", self.op);
         ms
     }
 }
