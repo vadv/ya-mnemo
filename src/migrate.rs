@@ -71,6 +71,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "0011_doc_branch.sql",
         include_str!("../sql/migrations/0011_doc_branch.sql"),
     ),
+    (
+        "0012_matched_terms.sql",
+        include_str!("../sql/migrations/0012_matched_terms.sql"),
+    ),
 ];
 
 /// Разбирает встроенные миграции и проверяет, что версии не дублируются.

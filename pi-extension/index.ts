@@ -173,15 +173,25 @@ function first_heading(md: string): string {
  * обрыв за конец мысли. Аннотация «где читать целиком» живёт в description
  * инструмента, а не в каждом результате.
  */
-function fmtItems(items: SearchItem[], docCount: number, weak: boolean): string {
-	if (items.length === 0) return JSON.stringify({ found: 0, weak: false, doc_count: 0, items: [] });
+function fmtItems(
+	items: SearchItem[],
+	docCount: number,
+	weak: boolean,
+	matchedTerms: string[],
+): string {
+	if (items.length === 0)
+		return JSON.stringify({ found: 0, weak: false, doc_count: 0, matched_terms: matchedTerms, items: [] });
 	return JSON.stringify({
 		found: items.length,
 		// weak: точных совпадений нет — это ближайшие чанки, а не ответ на запрос.
 		weak,
+		// Query words the bank actually contains: strict-AND keeps only those, so
+		// ["как"] on "как варить рамен" means the answer is not there — while
+		// `weak` stays false, because the word did match.
 		// Три чанка одного файла — одно место, а не три источника; doc_count это
 		// и показывает, чтобы выдача не выглядела шире, чем она есть.
 		doc_count: docCount,
+		matched_terms: matchedTerms,
 		items: items.map((it, i) => {
 			const snippet = clip(it.markdown);
 			return {
@@ -225,8 +235,10 @@ export default function mnemoExtension(pi: ExtensionAPI) {
 			"Returns JSON — {found, weak, items:[{n, doc, chunk, tokens, cos, lexical, section, snippet, truncated}]}. " +
 			"cos is cosine similarity to the query (1 = identical); lexical says whether the words matched. " +
 			"weak true means nothing matched for sure — the items are only the nearest chunks, not an answer. " +
+			"matched_terms are the query words the bank contains: only a couple means no answer there, weak false or not. " +
 			"snippet is a passage, not the document: truncated true means the passage was cut, and " +
 			"mnemo_get with that doc gives the whole text. " +
+			"One element per document: if the answer is split across chunks, mnemo_outline by that doc finds the rest. " +
 			"Call this at the start of a non-trivial task: the bank holds what the repository does not — " +
 			"design notes, past decisions, corrections, vendor specifics. " +
 			"If nothing comes back, retry once with the domain vocabulary the documents would use rather " +
@@ -269,9 +281,16 @@ export default function mnemoExtension(pi: ExtensionAPI) {
 					}),
 				},
 				signal,
-			)) as { items: SearchItem[]; returned_tokens: number; truncated: boolean; doc_count: number; weak: boolean };
+			)) as {
+				items: SearchItem[];
+				returned_tokens: number;
+				truncated: boolean;
+				doc_count: number;
+				weak: boolean;
+				matched_terms: string[];
+			};
 			return {
-				content: [{ type: "text", text: fmtItems(res.items, res.doc_count, res.weak) }],
+				content: [{ type: "text", text: fmtItems(res.items, res.doc_count, res.weak, res.matched_terms) }],
 				details: {
 					bank,
 					returnedTokens: res.returned_tokens,

@@ -54,6 +54,10 @@ pub(super) struct SearchResponse {
     /// этом не пустая — dense-ветка всегда возвращает ближайшие чанки, — но они
     /// не ответ на запрос.
     weak: bool,
+    /// Какие лексемы запроса есть в банке. strict-AND оставляет только их, поэтому
+    /// «сработало только `как`» — это «ответа в банке нет», а не «нашли»:
+    /// `weak` на такое не ругается, лексика формально совпала.
+    matched_terms: Vec<String>,
     items: Vec<SearchItem>,
 }
 
@@ -167,7 +171,8 @@ pub(super) async fn search(
     let rows = client
         .query(
             "select chunk_id, chunk_no, document_key, generation, heading_path, tokens, markdown,
-                    doc_status, doc_updated_at, matched_by, dense_rank, fts_rank, score, dense_cos
+                    doc_status, doc_updated_at, matched_by, dense_rank, fts_rank, score, dense_cos,
+                    matched_terms
              from hybrid_search($1, $2, $3::text::vector, $4, 60, 200, $5, $6)",
             &[
                 &bank,
@@ -213,6 +218,11 @@ pub(super) async fn search(
     // хвост выдачи отброшен.
     let truncated = used > budget || items.len() < rows.len();
 
+    // Одинаково у всех строк: это свойство запроса, а не чанка.
+    let matched_terms: Vec<String> = rows
+        .first()
+        .and_then(|r| r.get::<_, Option<Vec<String>>>(14))
+        .unwrap_or_default();
     // Точных совпадений нет: лексика не нашла ничего, а ближайший чанк по
     // смыслу не дотягивает до порога.
     let best_cos = items
@@ -232,6 +242,7 @@ pub(super) async fn search(
         returned_tokens = used,
         truncated,
         weak,
+        ?matched_terms,
         latency_ms = ms,
         "поиск выполнен"
     );
@@ -241,6 +252,7 @@ pub(super) async fn search(
         returned_tokens: used,
         truncated,
         weak,
+        matched_terms,
         doc_count: {
             let mut keys: Vec<&str> = items.iter().map(|i| i.document_key.as_str()).collect();
             keys.sort_unstable();

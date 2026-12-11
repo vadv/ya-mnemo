@@ -43,11 +43,14 @@ have asked — and, if the answer was yes, until the file is written and
 
 - Start with `mnemo_search`: hybrid dense + full-text, so a Russian query finds English text and
   vice versa. One element per document — `matched_by` says where it came from: `chunk` (the text),
-  `key_summary` (only `key`/`summary`) or `both`. The result is JSON — `found`, `weak`, `doc_count`,
-  and `items[]` with `doc`, `chunk`, `tokens`, `cos`, `lexical`, `matched_by`, `updated`, `status`,
-  `section`, `snippet` and `truncated`; a snippet is a passage, not the document. `weak: true` means
-  nothing matched for sure — the items are only the nearest chunks, so retry
-  with the vocabulary the documents themselves would use.
+  `key_summary` (only `key`/`summary`) or `both`. The result is JSON — `found`, `weak`,
+  `matched_terms`, `doc_count`, and `items[]` with `doc`, `chunk`, `tokens`, `cos`, `lexical`,
+  `matched_by`, `updated`, `status`, `section`, `snippet` and `truncated`; a snippet is a passage,
+  not the document. `weak: true` means nothing matched for sure — the items are only the nearest
+  chunks, so retry with the vocabulary the documents themselves would use. `matched_terms` are the
+  query words the bank contains: only a couple of them (a stopword, say) means the answer is not
+  there, even when `weak` is false. If the answer is split across chunks, `mnemo_outline` by that
+  `doc` finds the rest.
 - Narrow with `path_prefix` ("adpg18/") when the project inside the bank is already known, and with
   `since` (a date) for what changed after the last session. `updated` on a hit says when the fact was
   written — trust it over your recollection, and say so when it is old.

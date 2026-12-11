@@ -725,6 +725,33 @@ async fn document_is_found_by_summary() {
         matches!(by, "chunk" | "key_summary" | "both"),
         "неизвестное происхождение {by}: {body}"
     );
+
+    // `matched_terms`: какие лексемы запроса есть в банке. На части запроса, которой
+    // в банке нет, выдача всё равно непустая (dense всегда притянет ближайшее), а
+    // списка не будет — по нему агент и понимает, что ответа нет, тогда как `weak`
+    // молчит: лексика формально совпала.
+    let (status2, body2) = app
+        .post_json(
+            "/v1/banks/meta/search",
+            r#"{"query":"кластер zzzqqx","limit":3}"#,
+        )
+        .await;
+    assert_eq!(status2, StatusCode::OK, "{body2}");
+    let v2: serde_json::Value = serde_json::from_str(&body2).expect("json");
+    let terms: Vec<&str> = v2["matched_terms"]
+        .as_array()
+        .unwrap_or_else(|| panic!("нет matched_terms: {body2}"))
+        .iter()
+        .filter_map(|t| t.as_str())
+        .collect();
+    assert!(
+        terms.contains(&"кластер"),
+        "сработавшая лексема потерялась: {body2}"
+    );
+    assert!(
+        !terms.contains(&"zzzqqx"),
+        "термина нет в банке, но он в списке: {body2}"
+    );
     // Чистый `key_summary` через API недостижим: чанковая dense-ветка всегда
     // отдаёт ближайшие чанки, поэтому документ, у которого меньше 200 чанков в
     // банке, попадёт в обе ветки. Проверяется то, что из этой недостижимости и
