@@ -143,6 +143,8 @@ struct Claimed {
     attempts: i32,
     claim_id: Uuid,
     markdown: String,
+    /// `теги из key + \n + summary` — по этому тексту документ ищется целиком.
+    retrieval: String,
 }
 
 /// Один заход за работой: забирает документ или `None`, если очередь пуста.
@@ -220,7 +222,7 @@ async fn claim(client: &mut Client) -> anyhow::Result<Option<Claimed>> {
                     and d.id = $1
                     and (d.status = 'pending' or (d.status = 'processing' and d.lease_until < now()))
                     and d.attempts < $5
-                  returning b.key, d.attempts, d.generation, d.key, d.markdown",
+                  returning b.key, d.attempts, d.generation, d.key, d.markdown, d.retrieval",
                 &[
                     &id,
                     &claim_id,
@@ -244,6 +246,7 @@ async fn claim(client: &mut Client) -> anyhow::Result<Option<Claimed>> {
             attempts: row.get(1),
             claim_id,
             markdown: row.get(4),
+            retrieval: row.get(5),
         }))
     }
     .await;
@@ -289,12 +292,19 @@ async fn process(state: &Arc<AppState>, c: &Claimed) -> anyhow::Result<bool> {
     let batch = state.embed_batch_size();
     // Batches по embed_batch_size: один документ даёт больше чанков, чем влезает
     // в один batch, а очередь inference ограничена — ждём слот, а не теряем чанки.
-    let texts: Vec<String> = chunks.iter().map(|c| c.plain.clone()).collect();
+    // Retrieval-текст документа едет в том же батче: один короткий текст сверху,
+    // отдельного похода за inference не нужно.
+    let mut texts: Vec<String> = chunks.iter().map(|c| c.plain.clone()).collect();
+    texts.push(c.retrieval.clone());
     let mut embeddings: Vec<Vec<f32>> = Vec::with_capacity(texts.len());
     for part in texts.chunks(batch) {
         embeddings.extend(state.infer.encode(part.to_vec()).await?);
     }
     let embed_ms = t_embed.ok();
+    // Последний элемент батча — документ, остальные — чанки.
+    let doc_embedding = embeddings
+        .pop()
+        .expect("retrieval-текст всегда добавлен в батч");
 
     let rows: Vec<db::ChunkRow<'_>> = chunks
         .iter()
@@ -310,7 +320,7 @@ async fn process(state: &Arc<AppState>, c: &Claimed) -> anyhow::Result<bool> {
 
     let mut client = state.client().await?;
     // Fencing: finalize проходит только при совпадении id + generation + claim_id.
-    let written = finalize(&mut client, c, &rows).await?;
+    let written = finalize(&mut client, c, &rows, &doc_embedding).await?;
 
     tracing::info!(
         document_id = c.document_id,
@@ -338,6 +348,7 @@ async fn finalize(
     client: &mut Client,
     c: &Claimed,
     rows: &[db::ChunkRow<'_>],
+    doc_embedding: &[f32],
 ) -> anyhow::Result<bool> {
     let t = obs::start("worker_finalize");
     let out = async {
@@ -376,6 +387,23 @@ async fn finalize(
             &[&c.document_id, &c.generation],
         )
         .await?;
+        // doc-embedding той же ревизии: fencing тот же, что у чанков.
+        tx.execute(
+            "update documents
+                set doc_embedding = $2::text::vector
+              where id = $1
+                and generation = $3
+                and claim_id = $4
+                and status = 'processing'",
+            &[
+                &c.document_id,
+                &db::vector_literal(doc_embedding),
+                &c.generation,
+                &c.claim_id,
+            ],
+        )
+        .await?;
+
         // Fencing token: если claim сменился, ни одного документа не заденем.
         let ready = tx
             .execute(

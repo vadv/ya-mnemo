@@ -250,8 +250,13 @@ date. The approval route goes through the line manager, not through HR.
 Срок в календарных днях задаёт параметром HR_LEAVE_LEAD_TIME_DAYS.
 MD
 
+# summary обязательна: короткая выжимка, по которой документ ищут, когда в
+# тексте нет ни одного термина запроса.
+jq -n --arg s 'Отпуск по HR: сроки, согласование, параметр HR_LEAVE_LEAD_TIME_DAYS' \
+      --rawfile t hr-leave.md '{summary: $s, text: $t}' > hr-leave.json
+
 curl -s -X PUT localhost:8090/v1/banks/demo/documents/hr%2Fleave.md \
-  -H "$H" -H 'content-type: text/markdown' --data-binary @hr-leave.md
+  -H "$H" -H 'content-type: application/json' --data-binary @hr-leave.json
 ```
 
 Ответ `202` — документ в очереди, индексация асинхронная. Пока он не готов,
@@ -267,17 +272,24 @@ curl -s -X POST localhost:8090/v1/banks/demo/search -H "$H" \
 
 ```json
 {"bank":"demo","query":"за сколько дней надо подавать заявку на отпуск",
- "returned_tokens":99,"truncated":false,"weak":false,
+ "returned_tokens":99,"truncated":false,"weak":false,"doc_count":1,
  "items":[{"chunk_id":1,"document_key":"hr/leave.md","generation":1,
            "chunk_no":1,"heading_path":"",
            "markdown":"# Отпуск и командировки\n\nЗаявка на отпуск...","tokens":99,
-           "score":1.967,"dense_cos":0.71,"dense_rank":1,"fts_rank":1}]}
+           "score":1.967,"dense_cos":0.71,"dense_rank":1,"fts_rank":1,
+           "matched_by":"both"}]}
 ```
 
 `returned_tokens` — сколько токенов результата ушло в контекст, `truncated` —
 обрезали ли по бюджету. `weak` — точных совпадений нет: лексика молчит и лучший
-`dense_cos` ниже порога `weak_cos`, то есть это просто ближайшие чанки. У каждого
-чанка `score` (слияние RRF), `dense_cos` (близость к запросу) и ранги по ветвям.
+`dense_cos` ниже порога `weak_cos`, то есть это просто ближайшие чанки.
+
+В выдаче один элемент на документ: дубли одного файла тратят контекст, не
+добавляя источников. `score` документа — сумма двух слагаемых RRF, по одному на
+ветку: `chunk_rank` (позиция лучшего чанка) и `metadata_rank` (ранг документа
+по `key` + `summary`). `matched_by` показывает происхождение, а не приоритет:
+`chunk` — совпал текст, `key_summary` — только `key` или выжимка, `both` — и то
+и другое. У каждого элемента остаются `dense_cos` и ранги по чанковым ветвям.
 `heading_path` — breadcrumb заголовков: пустой у
 чанка, который начинается с `h1`, потому что этот заголовок уже в теле чанка
 и дублировать его в breadcrumb значит раздувать term frequency в FTS.

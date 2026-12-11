@@ -137,6 +137,8 @@ type SearchItem = {
 	dense_cos: number | null;
 	dense_rank: number | null;
 	fts_rank: number | null;
+	/** Откуда элемент: `chunk` — по тексту, `key_summary` — по key/summary, `both`. */
+	matched_by: string;
 };
 
 /** Сколько символов чанка показывать в поиске. Полный текст — mnemo_get. */
@@ -191,6 +193,9 @@ function fmtItems(items: SearchItem[], docCount: number, weak: boolean): string 
 				// «ранг» — просто позиция в списке.
 				cos: it.dense_cos === null ? null : Math.round(it.dense_cos * 100) / 100,
 				lexical: it.fts_rank !== null,
+				// Откуда элемент в выдаче: совпадение по key/summary — не то же самое,
+				// что совпадение по тексту.
+				matched_by: it.matched_by,
 				// Когда факт записан: без этого «так и есть» не отличить от
 				// «так было полгода назад».
 				updated: it.updated_at,
@@ -450,8 +455,9 @@ export default function mnemoExtension(pi: ExtensionAPI) {
 			"runbook, a vendor quirk. " +
 			"Record an approved plan or a durable finding under .mnemo/<slug>.md before implementing it, once the " +
 			"user has agreed — the file survives the session, and the next session reads it instead of starting over. " +
-			"The body is markdown as-is, or `path` reads it from a file in the project; slashes in a key are fine, so " +
-			".mnemo/pg-proba-pooler.md is a valid key. " +
+			"`summary` is required: a short retrieval digest the model will search by — the subject, the " +
+				"decisions, the identifiers. `text` is the body as-is, or `path` reads it from a file in the " +
+				"project; slashes in a key are fine, so .mnemo/pg-proba-pooler.md is a valid key. " +
 			"This is also the correction mechanism: when a retrieved document turns out to be wrong, put a " +
 			"document saying what it claimed and what is true — the newer revision supersedes it. " +
 			"Not for the conversation itself: processing is asynchronous, and the document becomes " +
@@ -464,20 +470,37 @@ export default function mnemoExtension(pi: ExtensionAPI) {
 		annotations: { destructiveHint: false, idempotentHint: true },
 		parameters: Type.Object({
 			key: Type.Optional(Type.String({ description: "Document key; defaults to `path`" })),
-			markdown: Type.Optional(Type.String({ description: "Markdown content" })),
+			text: Type.Optional(Type.String({ description: "Markdown content" })),
+			markdown: Type.Optional(Type.String({ description: "Alias of `text`" })),
 			path: Type.Optional(
 				Type.String({ description: "File in the project to read and send, e.g. .mnemo/pooler-index-move.md" }),
 			),
 			bank: Type.Optional(Type.String()),
+			summary: Type.String({
+				description:
+					"Required retrieval digest: what the document is about, the decisions, the identifiers " +
+						"someone will search by. Not a copy of the heading and not a new fact",
+			}),
 		}),
 		async execute(_id, params, signal, _onUpdate, ctx) {
 			const { cred, bank } = target(ctx, params.bank);
 			const root = projectRoot(ctx.cwd);
 			// Путь файла дешевле, чем перепечатать содержимое в аргумент: одно движение вместо двух.
-			const markdown = params.path ? readFileSync(join(root, params.path), "utf8") : params.markdown;
+			const markdown = params.path
+				? readFileSync(join(root, params.path), "utf8")
+				: (params.text ?? params.markdown);
 			const key = params.key ?? params.path;
+			const summary = params.summary?.trim();
 			if (!key || !markdown) {
 				throw new MnemoError("mnemo_put needs `path`, or `key` with `markdown`");
+			}
+			// summary обязательна: по ней документ находят, когда в тексте нет ни одного
+			// термина запроса. Это выжимка от агента, а не копия заголовка.
+			if (!summary) {
+				throw new MnemoError(
+					"mnemo_put needs `summary`: a short retrieval digest — what the document is about, the " +
+						"decisions, the identifiers someone will search by",
+				);
 			}
 			// Без h1 документ теряет контекст в выдаче: чанк прилетает без заголовка, и читатель не знает, о чём он.
 			if (!/^# \S/m.test(markdown)) {
@@ -489,7 +512,11 @@ export default function mnemoExtension(pi: ExtensionAPI) {
 			const res = (await call(
 				cred,
 				docPath(bank, key),
-				{ method: "PUT", headers: { "content-type": "text/markdown" }, body: markdown },
+				{
+					method: "PUT",
+					headers: { "content-type": "application/json" },
+					body: JSON.stringify({ summary, text: markdown }),
+				},
 				signal,
 			)) as { status: string; generation: number; unchanged: boolean };
 			return {

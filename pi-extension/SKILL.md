@@ -21,8 +21,9 @@ If yes, stop and ask. Never put a document in the bank before the user says yes.
 2. Report: the decisions you took, the reasons, what you rejected and why. One
    question, not a memo — the user answers yes or no.
 3. Wait. Write `.mnemo/<slug>.md` only after the user agrees, then send it to
-   the bank: `mnemo_put` with `path = .mnemo/<slug>.md`. The file is read from
-   disk, so nothing is written twice.
+3. Wait. Write `.mnemo/<slug>.md` only after the user agrees, then send it to
+   the bank: `mnemo_put` with `path = .mnemo/<slug>.md` and a `summary`. The
+   file is read from disk, so nothing is written twice.
 
    `mnemo_put` rejects a document without an `h1`, so the file starts with
    `# <what this is>` and carries `Status:`, one `h2` per section — in the
@@ -41,9 +42,11 @@ have asked — and, if the answer was yes, until the file is written and
 ## Retrieving
 
 - Start with `mnemo_search`: hybrid dense + full-text, so a Russian query finds English text and
-  vice versa. The result is JSON — `found`, `weak`, `doc_count`, and `items[]` with `doc`, `chunk`, `tokens`,
-  `cos`, `lexical`, `updated`, `status`, `section`, `snippet` and `truncated`; a snippet is a passage, not the
-  document. `weak: true` means nothing matched for sure — the items are only the nearest chunks, so retry
+  vice versa. One element per document — `matched_by` says where it came from: `chunk` (the text),
+  `key_summary` (only `key`/`summary`) or `both`. The result is JSON — `found`, `weak`, `doc_count`,
+  and `items[]` with `doc`, `chunk`, `tokens`, `cos`, `lexical`, `matched_by`, `updated`, `status`,
+  `section`, `snippet` and `truncated`; a snippet is a passage, not the document. `weak: true` means
+  nothing matched for sure — the items are only the nearest chunks, so retry
   with the vocabulary the documents themselves would use.
 - Narrow with `path_prefix` ("adpg18/") when the project inside the bank is already known, and with
   `since` (a date) for what changed after the last session. `updated` on a hit says when the fact was
@@ -58,10 +61,13 @@ have asked — and, if the answer was yes, until the file is written and
 
 ## Storing
 
-- `mnemo_put` reads the file from disk when given `path`, and takes markdown directly
-  otherwise. Processing is asynchronous: `mnemo_list` shows `pending` until the document is
-  `ready`, and only then does search reach it — a document you just put is absent from search
-  by design, not missing.
+- `mnemo_put` takes three required fields: `key`, `summary` and `text`. It reads the file from
+  disk when given `path`, and takes the body directly otherwise. Processing is asynchronous:
+  `mnemo_list` shows `pending` until the document is `ready`, and only then does search reach it —
+  a document you just put is absent from search by design, not missing.
+- `summary` is a short retrieval digest, not a copy of the heading and not a new fact: the subject,
+  the decisions, the identifiers someone will search by. The document is found by `key`, by the
+  meaning of `summary`, and by `text` — a thin `summary` leaves the first two ways unused.
 - This is also the correction mechanism: when a retrieved document proves wrong or stale, put a
   document stating what it claimed and what is actually true. The newer revision supersedes it.
 

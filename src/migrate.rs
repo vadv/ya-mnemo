@@ -63,6 +63,14 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "0009_search_present_tokens.sql",
         include_str!("../sql/migrations/0009_search_present_tokens.sql"),
     ),
+    (
+        "0010_doc_search_meta.sql",
+        include_str!("../sql/migrations/0010_doc_search_meta.sql"),
+    ),
+    (
+        "0011_doc_branch.sql",
+        include_str!("../sql/migrations/0011_doc_branch.sql"),
+    ),
 ];
 
 /// Разбирает встроенные миграции и проверяет, что версии не дублируются.
