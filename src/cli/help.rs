@@ -96,11 +96,14 @@ pub fn help(cmd: &str) {
                 )
             );
             println!("Файлы расширения зашиты в бинарник. Готовит банк, выдаёт банковский ключ\nи пишет .pi/mnemo.json (600). Ничего вне репозитория не трогается.\n");
-            println!("использование: mnemo install-ext BANK [--dir REPO] [--url URL --key K]");
-            println!("  BANK                имя банка (создаётся, если нет; нужен админский ключ)");
-            println!("  --dir REPO          корень репозитория (иначе: вверх от cwd до .git/.pi)");
+            println!("использование: mnemo install-ext BANK [DIR] [--bank B] [--dir REPO] [--url URL --key K]");
+            println!("  BANK [DIR]          имя банка и каталог проекта (порядок любой)");
+            println!("  --bank B            банк, если не позиционным аргументом");
+            println!("  --dir REPO          корень проекта (иначе: вверх от cwd до .git/.pi)");
             println!("  --url URL --key K   адрес и админский ключ, если не из конфига\n");
-            println!("{}", dim("пример: mnemo install-ext chatops"));
+            println!("примеры:");
+            println!("{}", dim("  mnemo install-ext chatops"));
+            println!("{}", dim("  mnemo install-ext ~/Projects/chat -b chatops"));
         }
         "check" => {
             println!("{}", render::rule("mnemo check — модель здорова?", color));

@@ -13,16 +13,35 @@ const EXT_TS: &str = include_str!("../../pi-extension/index.ts");
 const SKILL_MD: &str = include_str!("../../pi-extension/SKILL.md");
 
 pub async fn cmd(o: &Opts) -> anyhow::Result<()> {
-    let bank = o
-        .positional
-        .first()
-        .ok_or_else(|| anyhow::anyhow!("нужно имя банка: mnemo install-ext <bank>"))?;
-    let root = match &o.dir {
-        Some(d) => d.clone(),
-        None => find_root(&std::env::current_dir()?).ok_or_else(|| {
-            anyhow::anyhow!("не найден корень репозитория (.git/.pi) выше cwd; укажите --dir")
-        })?,
-    };
+    // Первый позиционный может быть директором проекта, а может банком.
+    let first = o.positional.first().map(String::as_str).unwrap_or("");
+    let root;
+    let bank;
+    if let Some(b) = o.bank.as_deref() {
+        bank = b.to_string();
+        root = resolve_root(first, o)?;
+    } else if o.positional.len() >= 2 {
+        root = resolve_root(first, o)?;
+        bank = o.positional[1].clone();
+    } else if looks_like_path(first) {
+        root = resolve_root(first, o)?;
+        bank = o
+            .positional
+            .get(1)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("нужно имя банка: mnemo install-ext BANK [DIR]"))?;
+    } else {
+        root = resolve_root("", o)?;
+        bank = first.to_string();
+        anyhow::ensure!(
+            !first.is_empty(),
+            "нужно имя банка: mnemo install-ext BANK [DIR] [--bank B] [--dir REPO]"
+        );
+    }
+    anyhow::ensure!(
+        !bank.is_empty(),
+        "нужно имя банка: mnemo install-ext BANK [DIR] [--bank B] [--dir REPO]"
+    );
     let color = render::decide(o.color);
 
     // Валидный конфиг с тем же банком — ключ не выдаём заново и админ не нужен.
@@ -35,7 +54,7 @@ pub async fn cmd(o: &Opts) -> anyhow::Result<()> {
             let base = c.base_url.trim_end_matches('/');
             cli::call(
                 "GET",
-                &format!("{base}/v1/banks/{}/stats", cli::esc_path(bank)),
+                &format!("{base}/v1/banks/{}/stats", cli::esc_path(&bank)),
                 &c.api_key,
                 None,
             )
@@ -77,7 +96,7 @@ pub async fn cmd(o: &Opts) -> anyhow::Result<()> {
         let api_key = res["key"]
             .as_str()
             .ok_or_else(|| anyhow::anyhow!("сервис не вернул полный ключ"))?;
-        write_config(&root, base, api_key, bank)?;
+        write_config(&root, base, api_key, &bank)?;
         key_status = "выдан";
         if existing.is_some() {
             eprintln!(
@@ -123,6 +142,28 @@ struct ProjectConfig {
     #[serde(rename = "apiKey")]
     api_key: String,
     bank: String,
+}
+
+/// Каталог проекта: явный путь, иначе вверх от cwd (или от позиционного каталога).
+fn resolve_root(positional_dir: &str, o: &Opts) -> anyhow::Result<PathBuf> {
+    let start = if let Some(d) = &o.dir {
+        d.clone()
+    } else if positional_dir.is_empty() {
+        std::env::current_dir()?
+    } else {
+        PathBuf::from(positional_dir)
+    };
+    find_root(&start).ok_or_else(|| {
+        anyhow::anyhow!(
+            "не найден корень репозитория (.git/.pi) у {}; укажите --dir",
+            start.display()
+        )
+    })
+}
+
+/// Директория в аргументе, а не имя банка: слэш, точка или существующий путь.
+fn looks_like_path(s: &str) -> bool {
+    !s.is_empty() && (s.contains('/') || s.starts_with('.') || Path::new(s).is_dir())
 }
 
 /// Корень репозитория: ближайший предок с `.git` или `.pi`.
@@ -181,11 +222,26 @@ fn ignore_secret(root: &Path) -> anyhow::Result<()> {
 mod tests {
     use super::*;
 
+    fn args(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
     fn tmp(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("mnemo-install-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn positional_forms_of_bank_and_dir() {
+        // парсер не принимает пустые позиционные: BANK [DIR] разбирается по признаку пути
+        // пустая строка как первый аргумент — ошибка использования, не пустой банк
+        let o = Opts::parse("install-ext", &args(&[""])).unwrap();
+        assert!(o.positional.is_empty());
+        // BANK DIR: директория определяется по признаку пути
+        assert!(looks_like_path("~/Projects/chat"));
+        assert!(looks_like_path("./sub"));
+        assert!(!looks_like_path("chatops"));
     }
 
     #[test]

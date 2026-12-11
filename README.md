@@ -390,9 +390,11 @@ mnemo ingest --corpus /srv/corpus
 Ставится одной командой **внутрь чужого репозитория**:
 
 ```sh
-cd /path/to/agent-repo
-mnemo install-ext chatops   # имя банка обязательно; нужен админский ключ в конфиге CLI
+mnemo install-ext chatops                        # из корня проекта
+mnemo install-ext ~/Projects/chat -b chatops     # или аргументами из любого каталога
 ```
+
+Нужен админский ключ в конфиге CLI (`~/.config/mnemo/config.toml`, env, `--url/--key`).
 
 Файлы расширения зашиты в бинарник; команда создаёт банк (если нет), выдаёт
 банковский ключ и пишет `.pi/mnemo.json` (600, добавляется в `.gitignore`).

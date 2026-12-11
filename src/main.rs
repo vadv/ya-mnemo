@@ -217,7 +217,7 @@ fn allowed_flags(cmd: &str) -> &'static [&'static str] {
         "admin" => &[
             "--scope", "--bank", "-b", "--label", "--url", "--key", "--db", "--json",
         ],
-        "install-ext" => &["--dir", "--url", "--key"],
+        "install-ext" => &["--dir", "--bank", "-b", "--url", "--key"],
         "check" | "bench" => &["--model", "--json"],
         _ => &[],
     }
