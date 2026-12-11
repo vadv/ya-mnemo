@@ -5,7 +5,7 @@ use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt, Env
 /// Структурированные JSON-логи (§11 architecture.md). Уровень — `RUST_LOG`.
 ///
 /// Писатель — stderr: stdout остаётся свободным под данные (например,
-/// `mnemo qvec` отдаёт вектор в stdout для подстановки в SQL).
+/// `mnemo search --json` отдаёт результат в stdout для пайпов).
 pub fn init() {
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("info,mnemo=debug,tokio_postgres=warn"));

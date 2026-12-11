@@ -10,7 +10,7 @@ CONFIG      ?= mnemo.toml
 BIN         ?= ./target/release/mnemo
 
 .DEFAULT_GOAL := help
-.PHONY: help fmt lint test test-db db-up db-down db-reset check serve key ingest search eval bench clean
+.PHONY: help fmt lint test test-db db-up db-down db-reset check serve key ingest search bench clean
 
 help: ## список целей
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-10s %s\n", $$1, $$2}'
@@ -47,14 +47,11 @@ serve: ## запустить сервис
 key: ## выдать админский ключ: make key SCOPE=admin|bank BANK=demo
 	$(BIN) admin create-key --scope $(or $(SCOPE),admin) $(if $(BANK),--bank $(BANK))
 
-ingest: ## загрузить корпус: make ingest CORPUS=dir
-	$(BIN) ingest --corpus $(CORPUS) --db "$${MNEMO_DATABASE_URL:-postgres://127.0.0.1:5432/mnemo}"
+ingest: ## загрузить корпус: make ingest CORPUS=dir (реквизиты из ~/.config/mnemo/config.toml)
+	$(BIN) ingest --corpus $(CORPUS)
 
 search: ## поиск из CLI: make search Q="запрос" [BANK=demo]
-	$(BIN) search "$(Q)" $(if $(BANK),--bank $(BANK)) --db "$${MNEMO_DATABASE_URL:-postgres://127.0.0.1:5432/mnemo}"
-
-eval: ## качество поиска по разметке: make eval LABELS=file.tsv
-	$(BIN) eval --labels $(LABELS) --db "$${MNEMO_DATABASE_URL:-postgres://127.0.0.1:5432/mnemo}"
+	$(BIN) search "$(Q)" $(if $(BANK),--bank $(BANK))
 
 bench: ## латентность и размерность на CPU
 	cargo run --release -- bench

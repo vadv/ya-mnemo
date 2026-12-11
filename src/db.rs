@@ -6,7 +6,6 @@ use tokio_postgres::{Client, NoTls};
 #[derive(Debug, Clone, Copy)]
 pub struct DocRef {
     pub document_id: i64,
-    pub bank_id: i64,
     pub generation: i32,
 }
 
@@ -29,11 +28,6 @@ pub struct ChunkRow<'a> {
     pub embedding: &'a [f32],
 }
 
-/// Фаза 1 (§9 Create/update): банк + документ как `pending`, `generation`
-/// растёт, `attempts` сбрасывается, старый claim отзывается.
-///
-/// `active_generation` не трогается — поиску остаётся видимой предыдущая
-/// готовая ревизия.
 /// Существует ли банк. Автосоздания больше нет: загрузка в несуществующий
 /// банк — 404, а не новый банк от опечатки в пути.
 pub async fn bank_exists(client: &mut Client, bank: &str) -> anyhow::Result<bool> {
@@ -43,6 +37,11 @@ pub async fn bank_exists(client: &mut Client, bank: &str) -> anyhow::Result<bool
         .is_some())
 }
 
+/// Фаза 1 (§9 Create/update): банк + документ как `pending`, `generation`
+/// растёт, `attempts` сбрасывается, старый claim отзывается.
+///
+/// `active_generation` не трогается — поиску остаётся видимой предыдущая
+/// готовая ревизия.
 pub async fn begin_document(client: &mut Client, doc: &NewDocument<'_>) -> anyhow::Result<DocRef> {
     let t = crate::obs::start("db_begin_document");
     let out = async {
@@ -73,7 +72,7 @@ pub async fn begin_document(client: &mut Client, doc: &NewDocument<'_>) -> anyho
                    lease_until   = null,
                    last_error    = null,
                    updated_at    = now()
-                 returning id, bank_id, generation",
+                 returning id, generation",
                 &[
                     &bank,
                     &doc.key,
@@ -87,8 +86,7 @@ pub async fn begin_document(client: &mut Client, doc: &NewDocument<'_>) -> anyho
             .context("upsert документа")
             .map(|r| DocRef {
                 document_id: r.get(0),
-                bank_id: r.get(1),
-                generation: r.get(2),
+                generation: r.get(1),
             })
     }
     .await;
@@ -120,81 +118,6 @@ pub async fn ready_hash(
         )
         .await?;
     Ok(row.map(|r| r.get(0)))
-}
-
-/// Фаза 2 (§9 Process/finalize): чанки ревизии и перевод документа в `ready`.
-///
-/// Чанки предыдущих ревизий удаляются здесь же, в той же транзакции, поэтому
-/// в базе никогда не остаётся двух видимых ревизий одного документа.
-pub async fn finalize_document(
-    client: &mut Client,
-    d: &DocRef,
-    chunks: &[ChunkRow<'_>],
-) -> anyhow::Result<()> {
-    let t = crate::obs::start("db_finalize_document");
-    let out = async {
-        let tx = client.transaction().await.context("транзакция finalize")?;
-        tx.execute(
-            "delete from chunks where document_id = $1 and generation <> $2",
-            &[&d.document_id, &d.generation],
-        )
-        .await
-        .context("удаление чужих ревизий")?;
-
-        for (i, c) in chunks.iter().enumerate() {
-            tx.execute(
-                "insert into chunks
-                   (document_id, bank_id, generation, chunk_no, heading_path, markdown, plain, tokens, embedding)
-                 values ($1, $2, $3, $4, $5, $6, $7, $8, $9::text::vector)
-                 on conflict (document_id, generation, chunk_no) do update set
-                   heading_path = excluded.heading_path,
-                   markdown     = excluded.markdown,
-                   plain        = excluded.plain,
-                   tokens       = excluded.tokens,
-                   embedding    = excluded.embedding",
-                &[
-                    &d.document_id,
-                    &d.bank_id,
-                    &d.generation,
-                    &((i + 1) as i32),
-                    &c.heading_path,
-                    &c.markdown,
-                    &c.plain,
-                    &(c.tokens as i32),
-                    &vector_literal(c.embedding),
-                ],
-            )
-            .await
-            .context("вставка чанка")?;
-        }
-
-        tx.execute(
-            "update documents
-                set active_generation = $2,
-                    status = 'ready',
-                    last_error = null,
-                    claim_id = null,
-                    lease_until = null,
-                    processed_at = now(),
-                    updated_at = now()
-              where id = $1",
-            &[&d.document_id, &d.generation],
-        )
-        .await
-        .context("перевод в ready")?;
-        tx.commit().await.context("commit finalize")
-    }
-    .await;
-    match out {
-        Ok(()) => {
-            t.ok();
-            Ok(())
-        }
-        Err(e) => {
-            t.fail(&e);
-            Err(e)
-        }
-    }
 }
 
 /// Документ целиком исчезает из поиска и из stats (§9 Delete).

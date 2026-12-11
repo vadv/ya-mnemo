@@ -13,7 +13,6 @@ const CYAN: &str = "\x1b[36m";
 const MAGENTA: &str = "\x1b[35m";
 const GREEN: &str = "\x1b[32m";
 const RED: &str = "\x1b[31m";
-const YELLOW: &str = "\x1b[33m";
 const RESET: &str = "\x1b[0m";
 
 /// Красим только живой терминал; `NO_COLOR` — общепринятый выключатель.
@@ -133,14 +132,6 @@ pub fn err(text: &str, color: bool) -> String {
     }
 }
 
-pub fn warn(text: &str, color: bool) -> String {
-    if color {
-        format!("{YELLOW}{text}{RESET}")
-    } else {
-        text.to_string()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -172,7 +163,6 @@ mod tests {
     fn status_helpers_respect_color_flag() {
         assert_eq!(ok("готово", true), format!("{GREEN}готово{RESET}"));
         assert_eq!(err("сломалось", false), "сломалось");
-        assert_eq!(warn("осторожно", true), format!("{YELLOW}осторожно{RESET}"));
         assert!(!err("сломалось", false).contains('\x1b'));
     }
 }
