@@ -408,9 +408,6 @@ pub async fn wait_ready(
 
 use tower::ServiceExt as _;
 
-pub fn sha256(v: &str) -> String {
-    format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(v.as_bytes()))
-}
 
 /// Приёмочные тесты сериализуются: все они работают с одной тестовой базой,
 /// и параллельный `cargo test` обрезал бы чужие строки в таблице.

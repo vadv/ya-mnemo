@@ -355,21 +355,31 @@ async fn admin_cmd(o: &Opts) -> anyhow::Result<()> {
     admin_via_db(o).await
 }
 
+/// Разбор и проверка запроса на ключ: одна валидация на оба пути (API и первый ключ).
+fn key_request(o: &Opts) -> anyhow::Result<(String, Option<String>, String, bool)> {
+    let scope = o.scope.clone().unwrap_or_else(|| "admin".to_string());
+    let admin = match scope.as_str() {
+        "admin" => true,
+        "bank" => false,
+        other => anyhow::bail!("scope должен быть admin или bank, получен {other}"),
+    };
+    let bank = o.bank.clone();
+    if admin && bank.is_some() {
+        anyhow::bail!("админскому ключу банк не нужен");
+    }
+    if !admin && bank.is_none() {
+        anyhow::bail!("для scope=bank нужен --bank B");
+    }
+    Ok((scope, bank, o.label.clone().unwrap_or_default(), admin))
+}
+
 /// Выдача и отзыв через API: тот же HTTP, что и у расширения pi.
 async fn admin_via_api(cred: &cli::Credentials, o: &Opts) -> anyhow::Result<()> {
     let (base, key) = cred.service()?;
     let color = render::decide(o.color);
     match o.positional.first().map(String::as_str).unwrap_or("") {
         "create-key" => {
-            let scope = o.scope.clone().unwrap_or_else(|| "admin".to_string());
-            let bank = o.bank.clone();
-            let label = o.label.clone().unwrap_or_default();
-            if scope == "admin" && bank.is_some() {
-                anyhow::bail!("админскому ключу банк не нужен");
-            }
-            if scope == "bank" && bank.is_none() {
-                anyhow::bail!("для scope=bank нужен --bank B");
-            }
+            let (scope, bank, label, _) = key_request(o)?;
             let body = serde_json::json!({ "scope": scope, "bank": bank, "label": label });
             let res = cli::call(
                 "POST",
@@ -383,7 +393,7 @@ async fn admin_via_api(cred: &cli::Credentials, o: &Opts) -> anyhow::Result<()> 
                 "{}",
                 render::ok(
                     &format!(
-                        "key_id {}  scope {scope}  банк {}",
+                        "key_id {}  scope {scope}  банк {}  label {label}",
                         res["key_id"].as_str().unwrap_or("-"),
                         bank.unwrap_or_else(|| "-".into())
                     ),
@@ -456,20 +466,7 @@ async fn admin_via_db(o: &Opts) -> anyhow::Result<()> {
 
     match sub {
         "create-key" => {
-            let scope = o.scope.clone().unwrap_or_else(|| "admin".to_string());
-            let bank = o.bank.clone();
-            let label = o.label.clone().unwrap_or_default();
-            let admin = match scope.as_str() {
-                "admin" => true,
-                "bank" => false,
-                other => anyhow::bail!("scope должен быть admin или bank, получен {other}"),
-            };
-            if admin && bank.is_some() {
-                anyhow::bail!("админскому ключу банк не нужен");
-            }
-            if !admin && bank.is_none() {
-                anyhow::bail!("для scope=bank нужен --bank B");
-            }
+            let (scope, bank, label, admin) = key_request(o)?;
             let (id, key) =
                 crate::auth::create(&mut client, admin, bank.as_deref(), &label).await?;
             // Полный ключ печатается один раз и больше нигде не появляется.
@@ -478,7 +475,7 @@ async fn admin_via_db(o: &Opts) -> anyhow::Result<()> {
                 "{}",
                 render::ok(
                     &format!(
-                        "key_id {id}  scope {scope}  bank {}  label {label}",
+                        "key_id {id}  scope {scope}  банк {}  label {label}",
                         bank.unwrap_or_else(|| "-".into())
                     ),
                     color
@@ -874,5 +871,27 @@ mod tests {
         // --json обещан справкой check/bench — парсер обязан его принимать.
         assert!(Opts::parse("check", &args(&["--json"])).is_ok());
         assert!(Opts::parse("bench", &args(&["--json"])).is_ok());
+    }
+
+    #[test]
+    fn key_request_validates_scope_and_bank() {
+        let o = Opts::parse("admin", &args(&["create-key"])).unwrap();
+        let (scope, bank, _, admin) = key_request(&o).unwrap();
+        assert_eq!((scope.as_str(), bank, admin), ("admin", None, true));
+        let o = Opts::parse(
+            "admin",
+            &args(&["create-key", "--scope", "bank", "--bank", "demo"]),
+        )
+        .unwrap();
+        assert!(key_request(&o).is_ok());
+        // bank без банка, admin с банком, мусорный scope — отказы на обоих путях.
+        for bad in [
+            vec!["create-key", "--scope", "bank"],
+            vec!["create-key", "--bank", "demo"],
+            vec!["create-key", "--scope", "root"],
+        ] {
+            let o = Opts::parse("admin", &args(&bad)).unwrap();
+            assert!(key_request(&o).is_err(), "ожидался отказ: {bad:?}");
+        }
     }
 }
