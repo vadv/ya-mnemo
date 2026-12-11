@@ -436,8 +436,8 @@ export default function mnemoExtension(pi: ExtensionAPI) {
 		description:
 			"Store durable knowledge in the bank: an approved plan, a decision and its reasoning, a finding, a " +
 			"runbook, a vendor quirk. " +
-			"Record an approved plan or a durable finding under .mnemo/<slug>.md before implementing it — the file " +
-			"survives the session, and the next session reads it instead of starting over. " +
+			"Record an approved plan or a durable finding under .mnemo/<slug>.md before implementing it, once the " +
+			"user has agreed — the file survives the session, and the next session reads it instead of starting over. " +
 			"The body is markdown as-is, or `path` reads it from a file in the project; slashes in a key are fine, so " +
 			".mnemo/pg-proba-pooler.md is a valid key. " +
 			"This is also the correction mechanism: when a retrieved document turns out to be wrong, put a " +
@@ -446,7 +446,8 @@ export default function mnemoExtension(pi: ExtensionAPI) {
 			"searchable once mnemo_list shows status=ready.",
 		promptSnippet: "Record a decision, finding or approved plan in the knowledge base",
 		promptGuidelines: [
-			"Use mnemo_put to record an approved plan or a durable finding under .mnemo/<slug>.md before implementing it; the mnemo skill has the format.",
+			"Record an approved plan or a durable finding under .mnemo/<slug>.md before implementing it, but only after " +
+			"the user has agreed; the mnemo skill says when to ask and what shape to fill in.",
 		],
 		annotations: { destructiveHint: false, idempotentHint: true },
 		parameters: Type.Object({
@@ -465,6 +466,13 @@ export default function mnemoExtension(pi: ExtensionAPI) {
 			const key = params.key ?? params.path;
 			if (!key || !markdown) {
 				throw new MnemoError("mnemo_put needs `path`, or `key` with `markdown`");
+			}
+			// Без h1 документ теряет контекст в выдаче: чанк прилетает без заголовка, и читатель не знает, о чём он.
+			if (!/^# \S/m.test(markdown)) {
+				throw new MnemoError(
+					`a document without an h1 is rejected: the first line must be \`# <what this is>\`. ` +
+						`The mnemo skill has the shape to fill in.`,
+				);
 			}
 			const res = (await call(
 				cred,

@@ -14,22 +14,30 @@ ordinary key.
 
 Test: would a future session waste work without this? A chosen approach and its
 reasons, research you did not get from the repository, a plan the user approved.
-If yes, record it. A small fix, a routine step, a passing observation — no.
+A small fix, a routine step, a passing observation — no.
+If yes, stop and ask. Never put a document in the bank before the user says yes.
 
 1. Look in `.mnemo/` first; the same work may already be recorded.
-2. Write `.mnemo/<slug>.md`: goal, why, scope and non-goals, decisions with
-   their reasons, current state, next step, sources. An initiative goes in
-   before the code; research goes in while it is still fresh.
-3. Send it to the bank: `mnemo_put` with `path = .mnemo/<slug>.md`. The file is
-   read from disk, so nothing is written twice.
+2. Report: the decisions you took, the reasons, what you rejected and why. One
+   question, not a memo — the user answers yes or no.
+3. Wait. Write `.mnemo/<slug>.md` only after the user agrees, then send it to
+   the bank: `mnemo_put` with `path = .mnemo/<slug>.md`. The file is read from
+   disk, so nothing is written twice.
+
+   `mnemo_put` rejects a document without an `h1`, so the file starts with
+   `# <what this is>` and carries `Status:`, one `h2` per section — in the
+   language of the document. An initiative goes in before the code; research
+   goes in while it is still fresh.
 
 The file is the source of truth: a human reads it in diffs, the next session
 reads it instead of starting over. When the recorded work changes or completes,
 edit the same file, note what was superseded and why, and send it again. Never
-create a second file for the same work.
+create a second file for the same work. A yes covers that document: a later
+revision — an update, a correction — needs no fresh ask.
 
-Before you finish: if the test above said yes, the task is not done until the
-file is written and `mnemo_put` has succeeded.
+Before you finish: if the test above said yes, the task is not done until you
+have asked — and, if the answer was yes, until the file is written and
+`mnemo_put` has succeeded.
 ## Retrieving
 
 - Start with `mnemo_search`: hybrid dense + full-text, so a Russian query finds English text and
