@@ -55,6 +55,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "0007_search_weights.sql",
         include_str!("../sql/migrations/0007_search_weights.sql"),
     ),
+    (
+        "0008_search_strict.sql",
+        include_str!("../sql/migrations/0008_search_strict.sql"),
+    ),
 ];
 
 /// Разбирает встроенные миграции и проверяет, что версии не дублируются.
