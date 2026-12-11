@@ -7,6 +7,8 @@ mod config;
 mod db;
 mod embed;
 mod error;
+#[cfg(test)]
+mod eval;
 mod infer;
 mod migrate;
 #[macro_use]
@@ -67,10 +69,7 @@ async fn main() {
         Err(msg) => {
             let color = render::decide(None);
             eprintln!("{}", render::err(&msg, color));
-            eprintln!(
-                "{}",
-                render::meta(&format!("подсказка: mnemo {cmd} --help"), color)
-            );
+            eprintln!("{}", render::meta(&format!("mnemo {cmd} --help"), color));
             std::process::exit(2);
         }
     };
@@ -81,7 +80,8 @@ async fn main() {
         "check" => cli::diag::check(&o),
         "ingest" => cli::ingest::cmd(&o).await,
         "search" => cli::search::cmd(&o).await,
-        "admin" => cli::admin::cmd(&o).await,
+        "bank" => cli::bank::cmd(&o).await,
+        "key" => cli::key::cmd(&o).await,
         "install-ext" => cli::install::cmd(&o).await,
         _ => {
             let color = render::decide(None);
@@ -89,7 +89,7 @@ async fn main() {
                 "{}",
                 render::err(&format!("неизвестная команда: {cmd}"), color)
             );
-            eprintln!("{}", render::meta("подсказка: mnemo --help", color));
+            eprintln!("{}", render::meta("mnemo --help", color));
             std::process::exit(2);
         }
     };
@@ -113,8 +113,6 @@ struct Opts {
     bank: Option<String>,
     limit: Option<usize>,
     corpus: Option<PathBuf>,
-    /// --dir: корень репозитория для install-ext (иначе ищется вверх от cwd).
-    dir: Option<PathBuf>,
     config: Option<PathBuf>,
     /// Адрес сервиса: если задан, CLI работает по сети и не грузит модель.
     url: Option<String>,
@@ -133,6 +131,19 @@ struct Opts {
 
 impl Opts {
     fn parse(cmd: &str, args: &[String]) -> Result<Self, String> {
+        // Подкоманда — первое слово после группы: опечатка в ней видна сразу.
+        let sub = args
+            .first()
+            .map(String::as_str)
+            .filter(|a| !a.starts_with('-'))
+            .unwrap_or("");
+        let subs = subcommands(cmd);
+        if !subs.is_empty() && !sub.is_empty() && !subs.contains(&sub) {
+            return Err(format!(
+                "неизвестная подкоманда {cmd} {sub}; допустимы: {}",
+                subs.join(", ")
+            ));
+        }
         let mut o = Self {
             model: PathBuf::from(DEFAULT_MODEL),
             db: std::env::var("MNEMO_DATABASE_URL").unwrap_or_else(|_| DEFAULT_DB.to_string()),
@@ -141,7 +152,6 @@ impl Opts {
             bank: None,
             limit: None,
             corpus: None,
-            dir: None,
             config: None,
             url: None,
             key: None,
@@ -150,7 +160,7 @@ impl Opts {
             json: false,
             positional: vec![],
         };
-        let allowed = allowed_flags(cmd);
+        let allowed = allowed_flags(cmd, sub);
         let mut it = args.iter();
         while let Some(a) = it.next() {
             if a == "--color" {
@@ -166,8 +176,13 @@ impl Opts {
             if a.starts_with('-') && !allowed.contains(&a.as_str()) {
                 let mut list = allowed.to_vec();
                 list.extend(["--color", "--no-color", "--help"]);
+                let name = if sub.is_empty() {
+                    cmd.to_string()
+                } else {
+                    format!("{cmd} {sub}")
+                };
                 return Err(format!(
-                    "неизвестный флаг {a} для команды {cmd}; допустимы: {}",
+                    "неизвестный флаг {a} для {name}; допустимы: {}",
                     list.join(", ")
                 ));
             }
@@ -186,7 +201,6 @@ impl Opts {
                 "--bank" | "-b" => o.bank = Some(value()?),
                 "--limit" => o.limit = Some(num(a, &value()?)?),
                 "--corpus" => o.corpus = Some(PathBuf::from(value()?)),
-                "--dir" => o.dir = Some(PathBuf::from(value()?)),
                 "--scope" => o.scope = Some(value()?),
                 "--label" => o.label = Some(value()?),
                 "--config" | "-c" => o.config = Some(PathBuf::from(value()?)),
@@ -210,19 +224,31 @@ impl Opts {
     }
 }
 
-/// Флаги, которые понимает команда. Всё прочее — ошибка использования.
-fn allowed_flags(cmd: &str) -> &'static [&'static str] {
+/// Подкоманды групп. Пусто — команда без подкоманд.
+fn subcommands(cmd: &str) -> &'static [&'static str] {
     match cmd {
-        "serve" => &["--config", "-c"],
-        "ingest" => &[
+        "bank" => &["list", "create", "delete"],
+        "key" => &["list", "create", "revoke"],
+        _ => &[],
+    }
+}
+
+/// Флаги, которые понимает команда (и её подкоманда). Всё прочее — ошибка использования.
+fn allowed_flags(cmd: &str, sub: &str) -> &'static [&'static str] {
+    match (cmd, sub) {
+        ("serve", _) => &["--config", "-c"],
+        ("ingest", _) => &[
             "--corpus", "--bank", "-b", "--limit", "--url", "--key", "--json",
         ],
-        "search" => &["--bank", "-b", "--limit", "--url", "--key", "--json"],
-        "admin" => &[
-            "--scope", "--bank", "-b", "--label", "--url", "--key", "--db", "--json",
+        ("search", _) => &["--bank", "-b", "--limit", "--url", "--key", "--json"],
+        // --json обещан только спискам.
+        ("bank", "list") | ("key", "list") => &["--url", "--key", "--json"],
+        ("key", "create") => &[
+            "--scope", "--bank", "-b", "--label", "--url", "--key", "--db",
         ],
-        "install-ext" => &["--dir", "--bank", "-b", "--url", "--key"],
-        "check" | "bench" => &["--model", "--json"],
+        ("bank", _) | ("key", _) => &["--url", "--key"],
+        ("install-ext", _) => &["--bank", "-b", "--url", "--key"],
+        ("check" | "bench", _) => &["--model", "--json"],
         _ => &[],
     }
 }
@@ -253,13 +279,13 @@ fn error_hint(e: &anyhow::Error) -> Option<&'static str> {
         .join(" ")
         .to_lowercase();
     if text.contains("refused") || text.contains("timed out") || text.contains("timeout") {
-        Some("подсказка: сервис запущен? mnemo serve --config FILE, либо проверьте --url")
+        Some("сервис запущен? mnemo serve --config FILE; проверьте --url")
     } else if text.contains("forbidden") {
-        Some("подсказка: операция требует админского ключа (scope=admin)")
+        Some("операция требует админского ключа (scope=admin)")
     } else if text.contains("bank_not_found") {
-        Some("подсказка: банк создаётся админским ключом: mnemo admin create-bank <key>")
+        Some("банк создаётся админским ключом: mnemo bank create <имя>")
     } else if text.contains("safetensors") || text.contains("tokenizer") || text.contains("model") {
-        Some("подсказка: веса модели нужны только check/bench; search и ingest ходят через сервис (--url/--key или ~/.config/mnemo/config.toml)")
+        Some("веса модели нужны только check и bench; search и ingest ходят через сервис")
     } else {
         None
     }
@@ -327,5 +353,22 @@ mod tests {
         // --json обещан справкой check/bench — парсер обязан его принимать.
         assert!(Opts::parse("check", &args(&["--json"])).is_ok());
         assert!(Opts::parse("bench", &args(&["--json"])).is_ok());
+    }
+
+    #[test]
+    fn subcommands_own_their_flags() {
+        assert!(Opts::parse("bank", &args(&["list", "--json"])).is_ok());
+        // --json обещан только спискам.
+        assert!(Opts::parse("bank", &args(&["create", "docs", "--json"])).is_err());
+        assert!(Opts::parse("key", &args(&["create", "--db", "postgres://x"])).is_ok());
+        // Подкоманда — первое слово: флаг перед ней не делает её подкомандой.
+        assert!(Opts::parse("key", &args(&["--json", "list"])).is_err());
+        let err = Opts::parse("bank", &args(&["ls"]))
+            .err()
+            .expect("опечатка в подкоманде — ошибка использования");
+        assert!(
+            err.contains("list"),
+            "ошибка должна перечислять подкоманды: {err}"
+        );
     }
 }

@@ -43,16 +43,7 @@ pub async fn cmd(o: &Opts) -> anyhow::Result<()> {
             progress(&render::err("ошибка: не utf-8", color));
             continue;
         };
-        // Банк по умолчанию — первый сегмент пути; корневые файлы не имеют банка.
-        let bank = cred
-            .bank
-            .clone()
-            .unwrap_or_else(|| rel.split('/').next().unwrap_or("_root").to_string());
-        let bank = if rel.contains('/') {
-            bank
-        } else {
-            "_root".to_string()
-        };
+        let bank = bank_for(cred.bank.as_deref(), &rel)?;
         match cli::call(
             "PUT",
             &cli::doc_url(base, &bank, &rel),
@@ -62,7 +53,7 @@ pub async fn cmd(o: &Opts) -> anyhow::Result<()> {
             Ok(res) => {
                 if res["unchanged"].as_bool() == Some(true) {
                     skipped += 1;
-                    progress("пропущен: не менялся");
+                    progress("не менялся");
                 } else {
                     ok += 1;
                     progress(&render::ok("ok", color));
@@ -108,4 +99,30 @@ fn walk(dir: &Path, ext: &str) -> anyhow::Result<Vec<PathBuf>> {
         }
     }
     Ok(out)
+}
+
+/// Банк для файла: явный (`--bank`/конфиг) — на все файлы; иначе первый сегмент
+/// пути. Файл в корне корпуса банка не имеет — это ошибка, а не молчаливый банк
+/// `_root`, которого никто не создаёт.
+fn bank_for(explicit: Option<&str>, rel: &str) -> anyhow::Result<String> {
+    match explicit {
+        Some(b) => Ok(b.to_string()),
+        None if rel.contains('/') => Ok(rel.split('/').next().unwrap_or_default().to_string()),
+        None => anyhow::bail!("{rel} лежит в корне корпуса: укажите --bank B"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bank_for_file() {
+        // Явный банк действует на все файлы, включая корень корпуса.
+        assert_eq!(bank_for(Some("docs"), "a/b.md").unwrap(), "docs");
+        assert_eq!(bank_for(Some("docs"), "root.md").unwrap(), "docs");
+        // Без банка — первый сегмент пути; корень корпуса банка не имеет.
+        assert_eq!(bank_for(None, "docs/a/b.md").unwrap(), "docs");
+        assert!(bank_for(None, "root.md").is_err());
+    }
 }

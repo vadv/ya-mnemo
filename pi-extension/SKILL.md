@@ -41,8 +41,10 @@ have asked — and, if the answer was yes, until the file is written and
 ## Retrieving
 
 - Start with `mnemo_search`: hybrid dense + full-text, so a Russian query finds English text and
-  vice versa. The result is JSON — `found`, `doc_count`, and `items[]` with `doc`, `chunk`, `tokens`,
-  `updated`, `status`, `section`, `snippet` and `truncated`; a snippet is a passage, not the document.
+  vice versa. The result is JSON — `found`, `weak`, `doc_count`, and `items[]` with `doc`, `chunk`, `tokens`,
+  `cos`, `lexical`, `updated`, `status`, `section`, `snippet` and `truncated`; a snippet is a passage, not the
+  document. `weak: true` means nothing matched for sure — the items are only the nearest chunks, so retry
+  with the vocabulary the documents themselves would use.
 - Narrow with `path_prefix` ("adpg18/") when the project inside the bank is already known, and with
   `since` (a date) for what changed after the last session. `updated` on a hit says when the fact was
   written — trust it over your recollection, and say so when it is old.

@@ -44,8 +44,8 @@ check: lint test test-db ## то, что гоняет CI: lint + юнит-тес
 serve: ## запустить сервис
 	$(BIN) serve --config $(CONFIG)
 
-key: ## выдать админский ключ: make key SCOPE=admin|bank BANK=demo
-	$(BIN) admin create-key --scope $(or $(SCOPE),admin) $(if $(BANK),--bank $(BANK))
+key: ## выдать ключ: make key BANK=demo | make key SCOPE=admin
+	$(BIN) key create $(if $(SCOPE),--scope $(SCOPE)) $(if $(BANK),--bank $(BANK))
 
 ingest: ## загрузить корпус: make ingest CORPUS=dir (реквизиты из ~/.config/mnemo/config.toml)
 	$(BIN) ingest --corpus $(CORPUS)

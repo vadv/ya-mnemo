@@ -5,11 +5,12 @@
 //! пользователю достаточно ключа. Приоритет у каждого поля свой: флаг →
 //! переменная окружения → файл.
 
-pub mod admin;
+pub mod bank;
 pub mod diag;
 pub mod help;
 pub mod ingest;
 pub mod install;
+pub mod key;
 pub mod search;
 
 use std::path::PathBuf;
@@ -94,13 +95,13 @@ pub fn call(
     Ok(call_status(method, url, key, body)?.1)
 }
 
-/// То же со статусом: create-bank различает «создан» (201) и «уже существует» (200).
-pub fn call_status(
+/// Запрос как есть: статус и тело, без разбора ошибок.
+fn send(
     method: &str,
     url: &str,
     key: &str,
     body: Option<(&str, String)>,
-) -> anyhow::Result<(u16, serde_json::Value)> {
+) -> anyhow::Result<(u16, String)> {
     let auth = format!("Bearer {key}");
     let mut res = match (method, body) {
         ("GET", None) => agent().get(url).header("authorization", auth).call()?,
@@ -117,8 +118,17 @@ pub fn call_status(
             .send(body)?,
         (m, b) => anyhow::bail!("несовместимая пара: {m} с телом {:?}", b.is_some()),
     };
-    let status = res.status().as_u16();
-    let text = res.body_mut().read_to_string()?;
+    Ok((res.status().as_u16(), res.body_mut().read_to_string()?))
+}
+
+/// То же со статусом: bank create различает «создан» (201) и «уже существует» (200).
+pub fn call_status(
+    method: &str,
+    url: &str,
+    key: &str,
+    body: Option<(&str, String)>,
+) -> anyhow::Result<(u16, serde_json::Value)> {
+    let (status, text) = send(method, url, key, body)?;
     if status >= 400 {
         // Сообщение API, а не голое «http status: 404»: код нужен подсказкам.
         let e = serde_json::from_str::<serde_json::Value>(&text).ok();
@@ -133,6 +143,12 @@ pub fn call_status(
         anyhow::bail!("{method} {url} → {status} {code}: {msg}");
     }
     Ok((status, serde_json::from_str(&text).unwrap_or_default()))
+}
+
+/// Статус без ошибки на 4xx: 403 и 404 — разные ответы, а не сбой (install-ext
+/// так узнаёт, что ключ от другого банка или банка ещё нет).
+pub fn probe(url: &str, key: &str) -> anyhow::Result<u16> {
+    Ok(send("GET", url, key, None)?.0)
 }
 
 /// Общий агент: 4xx/5xx не превращаются в ошибку ureq — статус и тело API

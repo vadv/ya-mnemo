@@ -1,6 +1,8 @@
 # CLI UX: план улучшения (v0.1.3 → v0.2)
 
 Статус: реализовано (все 5 пунктов), тесты и смоук пройдены.
+Устарело: имена `admin create-bank`, `admin create-key` и т.п. заменены на
+`bank …` / `key …`, `install-ext` больше не требует админ-ключ — см. `cli-restructure.md`.
 Область: только CLI (`src/main.rs`, `src/cli.rs`, `src/render.rs`). HTTP API,
 pi-extension и формат выдачи для агентов не трогаем — они уже решены
 (JSON по полям, см. историю «выдача поиска pi»).

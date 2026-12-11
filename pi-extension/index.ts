@@ -1,7 +1,7 @@
 /**
  * Расширение pi: база знаний mnemo.
  *
- * Четыре инструмента: поиск, выкачка документа целиком, список документов
+ * Пять инструментов: поиск, схема документа, выкачка целиком, список документов
  * (в том числе «что изменилось за период») и загрузка. Всё уходит в HTTP API
  * сервиса. Строки, которые читает модель, — на английском; комментарии —
  * по-русски, потому что читают их разработчики.
@@ -133,6 +133,10 @@ type SearchItem = {
 	heading_path: string;
 	markdown: string;
 	tokens: number;
+	score: number;
+	dense_cos: number | null;
+	dense_rank: number | null;
+	fts_rank: number | null;
 };
 
 /** Сколько символов чанка показывать в поиске. Полный текст — mnemo_get. */
@@ -167,10 +171,12 @@ function first_heading(md: string): string {
  * обрыв за конец мысли. Аннотация «где читать целиком» живёт в description
  * инструмента, а не в каждом результате.
  */
-function fmtItems(items: SearchItem[], docCount: number): string {
-	if (items.length === 0) return JSON.stringify({ found: 0, doc_count: 0, items: [] });
+function fmtItems(items: SearchItem[], docCount: number, weak: boolean): string {
+	if (items.length === 0) return JSON.stringify({ found: 0, weak: false, doc_count: 0, items: [] });
 	return JSON.stringify({
 		found: items.length,
+		// weak: точных совпадений нет — это ближайшие чанки, а не ответ на запрос.
+		weak,
 		// Три чанка одного файла — одно место, а не три источника; doc_count это
 		// и показывает, чтобы выдача не выглядела шире, чем она есть.
 		doc_count: docCount,
@@ -181,6 +187,10 @@ function fmtItems(items: SearchItem[], docCount: number): string {
 				doc: it.document_key,
 				chunk: it.chunk_no,
 				tokens: it.tokens,
+				// Близость к запросу и было ли лексическое совпадение: без них
+				// «ранг» — просто позиция в списке.
+				cos: it.dense_cos === null ? null : Math.round(it.dense_cos * 100) / 100,
+				lexical: it.fts_rank !== null,
 				// Когда факт записан: без этого «так и есть» не отличить от
 				// «так было полгода назад».
 				updated: it.updated_at,
@@ -207,7 +217,9 @@ export default function mnemoExtension(pi: ExtensionAPI) {
 		description:
 			"Hybrid search over this project's knowledge base — BGE-M3 dense vectors plus full-text search, " +
 			"merged with RRF, so a Russian question finds English text and vice versa. " +
-			"Returns JSON — {found, items:[{n, doc, chunk, tokens, section, snippet, truncated}]}. " +
+			"Returns JSON — {found, weak, items:[{n, doc, chunk, tokens, cos, lexical, section, snippet, truncated}]}. " +
+			"cos is cosine similarity to the query (1 = identical); lexical says whether the words matched. " +
+			"weak true means nothing matched for sure — the items are only the nearest chunks, not an answer. " +
 			"snippet is a passage, not the document: truncated true means the passage was cut, and " +
 			"mnemo_get with that doc gives the whole text. " +
 			"Call this at the start of a non-trivial task: the bank holds what the repository does not — " +
@@ -252,9 +264,9 @@ export default function mnemoExtension(pi: ExtensionAPI) {
 					}),
 				},
 				signal,
-			)) as { items: SearchItem[]; returned_tokens: number; truncated: boolean; doc_count: number };
+			)) as { items: SearchItem[]; returned_tokens: number; truncated: boolean; doc_count: number; weak: boolean };
 			return {
-				content: [{ type: "text", text: fmtItems(res.items, res.doc_count) }],
+				content: [{ type: "text", text: fmtItems(res.items, res.doc_count, res.weak) }],
 				details: {
 					bank,
 					returnedTokens: res.returned_tokens,

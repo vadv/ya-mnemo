@@ -318,6 +318,7 @@ pub async fn boot_with(
         ready: std::sync::atomic::AtomicBool::new(true),
         min_tokens: 1,
         max_tokens: 800,
+        weak_cos: 0.5,
         max_pending_documents: max_pending as i64,
         embed_batch_size: 8,
         cpu_threads: 2,

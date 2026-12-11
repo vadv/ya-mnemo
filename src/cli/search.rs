@@ -32,14 +32,20 @@ pub async fn cmd(o: &Opts) -> anyhow::Result<()> {
         println!(
             "{}",
             render::meta(
-                "подсказка: проверьте --bank и что корпус загружен (mnemo ingest)",
+                "проверьте --bank и что корпус загружен: mnemo ingest",
                 render::decide(color)
             )
         );
         return Ok(());
     }
-    println!("запрос: {text}");
     let color_on = render::decide(color);
+    println!("{}", render::meta(&format!("запрос: {text}"), color_on));
+    if res["weak"].as_bool() == Some(true) {
+        println!(
+            "{}",
+            render::meta("точных совпадений нет: показаны ближайшие чанки", color_on)
+        );
+    }
     for (i, it) in items.iter().enumerate() {
         println!(
             "\n{}",
@@ -54,14 +60,15 @@ pub async fn cmd(o: &Opts) -> anyhow::Result<()> {
                 color_on
             )
         );
+        // cos — близость к запросу; прочерк, если чанк нашла только лексика.
+        let cos = it["dense_cos"]
+            .as_f64()
+            .map(|c| format!(" · cos {c:.2}"))
+            .unwrap_or_else(|| " · cos —".to_string());
         println!(
             "{}",
             render::meta(
-                &format!(
-                    "чанк #{} · {} токенов",
-                    it["chunk_no"].as_i64().unwrap_or(0),
-                    it["tokens"].as_i64().unwrap_or(0)
-                ),
+                &format!("{} токенов{cos}", it["tokens"].as_i64().unwrap_or(0)),
                 color_on
             )
         );

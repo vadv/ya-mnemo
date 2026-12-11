@@ -1,8 +1,10 @@
-//! Установка pi-расширения в репозиторий: файлы зашиты в бинарник, банк и
-//! ключ готовятся через API, секрет ложится в `.pi/mnemo.json` (600).
+//! Установка pi-расширения в репозиторий: файлы зашиты в бинарник, ключ и
+//! секрет `.pi/mnemo.json` (600) готовятся через API.
 //!
-//! Повторный запуск идемпотентен: файлы обновляются, валидный конфиг с тем же
-//! банком сохраняется (ключ не плодится), банк создаётся только при отсутствии.
+//! Хватает ключа банка: он проверяется и пишется в конфиг как есть. Админ-ключ
+//! идёт дальше — создаёт банк, если его нет, и выдаёт банковский ключ; сам
+//! админ-ключ в репозиторий не попадает. Повторный запуск идемпотентен: файлы
+//! обновляются, валидный конфиг с тем же банком сохраняется (ключ не плодится).
 
 use crate::{cli, render, Opts};
 use std::path::{Path, PathBuf};
@@ -13,35 +15,12 @@ const EXT_TS: &str = include_str!("../../pi-extension/index.ts");
 const SKILL_MD: &str = include_str!("../../pi-extension/SKILL.md");
 
 pub async fn cmd(o: &Opts) -> anyhow::Result<()> {
-    // Первый позиционный может быть директором проекта, а может банком.
-    let first = o.positional.first().map(String::as_str).unwrap_or("");
-    let root;
-    let bank;
-    if let Some(b) = o.bank.as_deref() {
-        bank = b.to_string();
-        root = resolve_root(first, o)?;
-    } else if o.positional.len() >= 2 {
-        root = resolve_root(first, o)?;
-        bank = o.positional[1].clone();
-    } else if looks_like_path(first) {
-        root = resolve_root(first, o)?;
-        bank = o
-            .positional
-            .get(1)
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("нужно имя банка: mnemo install-ext BANK [DIR]"))?;
-    } else {
-        root = resolve_root("", o)?;
-        bank = first.to_string();
-        anyhow::ensure!(
-            !first.is_empty(),
-            "нужно имя банка: mnemo install-ext BANK [DIR] [--bank B] [--dir REPO]"
-        );
-    }
-    anyhow::ensure!(
-        !bank.is_empty(),
-        "нужно имя банка: mnemo install-ext BANK [DIR] [--bank B] [--dir REPO]"
-    );
+    let root = resolve_root(o.positional.first().map(String::as_str).unwrap_or(""))?;
+    let cred = cli::resolve(o.url.clone(), o.key.clone(), o.bank.clone());
+    let bank = cred
+        .bank
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("нужен банк: --bank B"))?;
     let color = render::decide(o.color);
 
     // Валидный конфиг с тем же банком — ключ не выдаём заново и админ не нужен.
@@ -49,16 +28,23 @@ pub async fn cmd(o: &Opts) -> anyhow::Result<()> {
     let existing = std::fs::read_to_string(&cfg_path)
         .ok()
         .and_then(|s| serde_json::from_str::<ProjectConfig>(&s).ok());
+    // Банк из конфига CLI не должен молча переподключать репозиторий к другому
+    // банку (и плодить ключи): смена банка — только явным --bank.
+    if let Some(c) = &existing {
+        if c.bank != bank && o.bank.is_none() {
+            anyhow::bail!(
+                "в {} записан банк {}, а в конфиге CLI — {bank}; сменить банк можно только явным --bank {bank}",
+                cfg_path.display(),
+                c.bank
+            );
+        }
+    }
     let keep = match &existing {
-        Some(c) if c.bank == *bank => {
+        Some(c) if c.bank == bank => {
             let base = c.base_url.trim_end_matches('/');
-            cli::call(
-                "GET",
-                &format!("{base}/v1/banks/{}/stats", cli::esc_path(&bank)),
-                &c.api_key,
-                None,
-            )
-            .is_ok()
+            stats(base, &bank, &c.api_key)
+                .map(|s| s == 200)
+                .unwrap_or(false)
         }
         _ => false,
     };
@@ -66,47 +52,64 @@ pub async fn cmd(o: &Opts) -> anyhow::Result<()> {
     let mut bank_status = "уже существует";
     let mut key_status = "сохранён";
     if !keep {
-        let cred = cli::resolve(o.url.clone(), o.key.clone(), None);
-        let (base, admin_key) = cred.service()?;
+        let (base, key) = cred.service()?;
         let base = base.trim_end_matches('/');
-        let (status, _) = cli::call_status(
-            "POST",
-            &format!("{base}/v1/banks"),
-            admin_key,
-            Some((
-                "application/json",
-                serde_json::json!({ "key": bank }).to_string(),
-            )),
-        )?;
-        bank_status = if status == 201 {
-            "создан"
-        } else {
-            "уже существует"
-        };
-        let res = cli::call(
-            "POST",
-            &format!("{base}/v1/admin/keys"),
-            admin_key,
-            Some((
-                "application/json",
-                serde_json::json!({ "scope": "bank", "bank": bank, "label": "pi-extension" })
-                    .to_string(),
-            )),
-        )?;
-        let api_key = res["key"]
-            .as_str()
-            .ok_or_else(|| anyhow::anyhow!("сервис не вернул полный ключ"))?;
-        write_config(&root, base, api_key, &bank)?;
-        key_status = "выдан";
-        if existing.is_some() {
-            eprintln!(
-                "{}",
-                render::meta(
-                    "прежний ключ банка действует до отзыва: mnemo admin list-keys / revoke-key",
-                    color,
-                )
-            );
+        // /v1/status отдают только админу: 200 — админ-ключ, 403 — ключ банка.
+        let admin = cli::probe(&format!("{base}/v1/status"), key)? == 200;
+        match stats(base, &bank, key)? {
+            200 => {}
+            404 if admin => {
+                let (status, _) = cli::call_status(
+                    "POST",
+                    &format!("{base}/v1/banks"),
+                    key,
+                    Some((
+                        "application/json",
+                        serde_json::json!({ "key": bank }).to_string(),
+                    )),
+                )?;
+                bank_status = if status == 201 {
+                    "создан"
+                } else {
+                    "уже существует"
+                };
+            }
+            // Сервер не раскрывает, что именно: чужой банк тоже отдаёт 404.
+            404 => anyhow::bail!(
+                "ключ не подходит к банку {bank} или банка нет; создать банк может админ: mnemo bank create {bank}"
+            ),
+            s => anyhow::bail!("сервис не принял ключ: HTTP {s}"),
         }
+        let api_key = if admin {
+            let res = cli::call(
+                "POST",
+                &format!("{base}/v1/admin/keys"),
+                key,
+                Some((
+                    "application/json",
+                    serde_json::json!({ "scope": "bank", "bank": bank, "label": "pi-extension" })
+                        .to_string(),
+                )),
+            )?;
+            key_status = "выдан";
+            if existing.is_some() {
+                eprintln!(
+                    "{}",
+                    render::meta(
+                        "прежний ключ банка действует до отзыва: mnemo key list, mnemo key revoke",
+                        color,
+                    )
+                );
+            }
+            res["key"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("сервис не вернул полный ключ"))?
+                .to_string()
+        } else {
+            key_status = "использован";
+            key.to_string()
+        };
+        write_config(&root, base, &api_key, &bank)?;
     }
 
     layout(&root)?;
@@ -116,22 +119,30 @@ pub async fn cmd(o: &Opts) -> anyhow::Result<()> {
         render::ok(&format!("банк {bank}: {bank_status}"), color)
     );
     println!(
-        "{}",
-        render::ok(
-            &format!(
-                "расширение: {}\nнавык:      {}\nконфиг:     {} (600, ключ {key_status})",
-                root.join(".pi/extensions/mnemo/index.ts").display(),
-                root.join(".agents/skills/mnemo/SKILL.md").display(),
-                cfg_path.display(),
-            ),
-            color
-        )
+        "расширение: {}",
+        root.join(".pi/extensions/mnemo/index.ts").display()
+    );
+    println!(
+        "навык:      {}",
+        root.join(".agents/skills/mnemo/SKILL.md").display()
+    );
+    println!(
+        "конфиг:     {} (600, ключ {key_status})",
+        cfg_path.display()
     );
     eprintln!(
         "{}",
-        render::meta("подсказка: перезапустите pi в этом репозитории", color)
+        render::meta("перезапустите pi в этом репозитории", color)
     );
     Ok(())
+}
+
+/// Статус банка по ключу: 200 — ключ подходит; 404 — банка нет или ключ от другого банка.
+fn stats(base: &str, bank: &str, key: &str) -> anyhow::Result<u16> {
+    cli::probe(
+        &format!("{base}/v1/banks/{}/stats", cli::esc_path(bank)),
+        key,
+    )
 }
 
 /// Форма `.pi/mnemo.json` — как читает расширение (camelCase).
@@ -144,26 +155,19 @@ struct ProjectConfig {
     bank: String,
 }
 
-/// Каталог проекта: явный путь, иначе вверх от cwd (или от позиционного каталога).
-fn resolve_root(positional_dir: &str, o: &Opts) -> anyhow::Result<PathBuf> {
-    let start = if let Some(d) = &o.dir {
-        d.clone()
-    } else if positional_dir.is_empty() {
+/// Каталог проекта: позиционный аргумент, иначе вверх от cwd.
+fn resolve_root(positional_dir: &str) -> anyhow::Result<PathBuf> {
+    let start = if positional_dir.is_empty() {
         std::env::current_dir()?
     } else {
         PathBuf::from(positional_dir)
     };
     find_root(&start).ok_or_else(|| {
         anyhow::anyhow!(
-            "не найден корень репозитория (.git/.pi) у {}; укажите --dir",
+            "не найден корень репозитория (.git/.pi) у {}; укажите каталог: mnemo install-ext DIR",
             start.display()
         )
     })
-}
-
-/// Директория в аргументе, а не имя банка: слэш, точка или существующий путь.
-fn looks_like_path(s: &str) -> bool {
-    !s.is_empty() && (s.contains('/') || s.starts_with('.') || Path::new(s).is_dir())
 }
 
 /// Корень репозитория: ближайший предок с `.git` или `.pi`.
@@ -233,14 +237,15 @@ mod tests {
     }
 
     #[test]
-    fn positional_forms_of_bank_and_dir() {
-        // парсер не принимает пустые позиционные: BANK [DIR] разбирается по признаку пути
-        // пустая строка как первый аргумент — ошибка использования, не пустой банк
-        assert!(Opts::parse("install-ext", &args(&[""])).is_err(), "пустой аргумент — ошибка использования");
-        // BANK DIR: директория определяется по признаку пути
-        assert!(looks_like_path("~/Projects/chat"));
-        assert!(looks_like_path("./sub"));
-        assert!(!looks_like_path("chatops"));
+    fn bank_is_a_flag_and_dir_is_positional() {
+        // Пустой позиционный — ошибка использования, а не пустой каталог.
+        assert!(
+            Opts::parse("install-ext", &args(&[""])).is_err(),
+            "пустой аргумент — ошибка использования"
+        );
+        let o = Opts::parse("install-ext", &args(&["/tmp/x", "--bank", "demo"])).unwrap();
+        assert_eq!(o.positional, vec!["/tmp/x".to_string()]);
+        assert_eq!(o.bank.as_deref(), Some("demo"));
     }
 
     #[test]

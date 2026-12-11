@@ -22,6 +22,13 @@ pub fn decide(force: Option<bool>) -> bool {
     })
 }
 
+/// Пустая строка перед блоком: одна, и только если её ещё нет.
+fn blank(out: &mut String) {
+    if out.is_empty() || out.ends_with("\n\n") {
+        return;
+    }
+    out.push_str(if out.ends_with('\n') { "\n" } else { "\n\n" });
+}
 /// Готовый markdown к выводу в терминал. Разбирает документ тем же
 /// `pulldown_cmark`, что и чанкер: расхождения между чанком и картинкой не
 /// не будет: парсер у чанкера и у картинки один.
@@ -30,33 +37,37 @@ pub fn markdown(md: &str, color: bool) -> String {
         return md.to_string();
     }
     let mut out = String::new();
-    // Глубина вложенности списков: у вложенного маркер с отступом.
-    let mut lists = 0usize;
+    // Стек списков: None — маркированный, Some(n) — нумерованный со счётчиком.
+    let mut lists: Vec<Option<u64>> = Vec::new();
     let mut link = false;
     for event in pulldown_cmark::Parser::new_ext(md, pulldown_cmark::Options::empty()) {
         match event {
+            // Уровень заголовка остаётся на месте: без «##» H1, H2 и H3 сливаются.
             Event::Start(Tag::Heading { level, .. }) => {
-                let weight = if level == pulldown_cmark::HeadingLevel::H1 {
-                    BOLD
-                } else {
-                    ""
-                };
-                out.push_str(&format!("{BOLD}{CYAN}{weight}"));
+                blank(&mut out);
+                out.push_str(&format!("{BOLD}{CYAN}{} ", "#".repeat(level as usize)));
             }
-            Event::End(TagEnd::Heading(_)) => out.push_str(&format!("{RESET}\n")),
+            Event::End(TagEnd::Heading(_)) => out.push_str(&format!("{RESET}\n\n")),
             // Конец абзаца — пустая строка: без неё markdown выливается стеной
             // текста, и в ней невозможно найти место.
             Event::End(TagEnd::Paragraph) => out.push_str("\n\n"),
             Event::Start(Tag::CodeBlock(_)) => out.push_str(&format!("{DIM}    ")),
-            Event::End(TagEnd::CodeBlock) => out.push_str(&format!("{RESET}\n")),
-            Event::Start(Tag::List(_)) => lists += 1,
+            Event::End(TagEnd::CodeBlock) => out.push_str(&format!("{RESET}\n\n")),
+            Event::Start(Tag::List(start)) => lists.push(start),
             Event::End(TagEnd::List(_)) => {
-                lists = lists.saturating_sub(1);
+                lists.pop();
                 out.push('\n');
             }
+            // Маркер — как в исходнике: «-» или номер, а не всё подряд «•».
             Event::Start(Tag::Item) => {
-                out.push_str(&"  ".repeat(lists.saturating_sub(1)));
-                out.push_str(&format!("{CYAN}•{RESET} "));
+                out.push_str(&"  ".repeat(lists.len().saturating_sub(1)));
+                match lists.last_mut() {
+                    Some(Some(n)) => {
+                        out.push_str(&format!("{n}. "));
+                        *n += 1;
+                    }
+                    _ => out.push_str("- "),
+                }
             }
             // Пункт списка закрывается переносом: без него три пункта становятся
             // одной строкой через точку с запятой.
@@ -83,11 +94,14 @@ pub fn markdown(md: &str, color: bool) -> String {
                 }
             }
             Event::SoftBreak | Event::HardBreak => out.push('\n'),
-            Event::Rule => out.push_str(&format!("{DIM}{}\n{RESET}", "─".repeat(48))),
+            Event::Rule => {
+                blank(&mut out);
+                out.push_str(&format!("{DIM}{}\n{RESET}\n", "─".repeat(48)));
+            }
             _ => {}
         }
     }
-    out
+    out.trim_end().to_string()
 }
 
 /// Ширина шапки результата: терминал у всех разный, 78 влезает всегда.
@@ -99,7 +113,7 @@ pub fn rule(title: &str, color: bool) -> String {
     let head = format!("── {title} ");
     let fill = "─".repeat(RULE_WIDTH.saturating_sub(head.chars().count()));
     if color {
-        format!("{CYAN}{BOLD}{head}{fill}{RESET}")
+        format!("{DIM}{head}{fill}{RESET}")
     } else {
         format!("{head}{fill}")
     }
@@ -151,11 +165,31 @@ mod tests {
         // маркеры и заголовки остаются на месте.
         let colored = markdown("# Заголовок\n\n- пункт\n", true);
         assert!(colored.contains('\x1b'), "в терминале цвет нужен");
-        assert!(colored.contains('•'), "маркер списка потерялся");
+        assert!(colored.contains("- пункт"), "маркер списка потерялся");
+        assert!(
+            rule("шапка", true).starts_with(DIM),
+            "рамка должна быть тусклой"
+        );
         assert!(colored.contains("пункт"), "текст пункта потерялся");
         // Шапка результата держит ширину и не рвётся на длинном пути.
         let long = "x".repeat(200);
         assert_eq!(rule(&long, false).chars().count(), 204);
+    }
+
+    /// Цветной рендер не теряет структуру: уровень заголовка и номера списка.
+    #[test]
+    fn colored_markdown_keeps_structure() {
+        let colored = markdown("## Раздел\n\n1. первый\n2. второй\n", true);
+        assert!(
+            colored.contains("## Раздел"),
+            "уровень заголовка: {colored:?}"
+        );
+        assert!(colored.contains("1. первый"), "нумерация: {colored:?}");
+        assert!(colored.contains("2. второй"), "нумерация: {colored:?}");
+        assert!(
+            !colored.contains("\n\n\n"),
+            "двойная пустая строка: {colored:?}"
+        );
     }
 
     /// Статусные хелперы красят только по флагу и не теряют текст.

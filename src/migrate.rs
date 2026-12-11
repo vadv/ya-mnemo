@@ -43,6 +43,18 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "0004_search_fn_filters.sql",
         include_str!("../sql/migrations/0004_search_fn_filters.sql"),
     ),
+    (
+        "0005_search_signals.sql",
+        include_str!("../sql/migrations/0005_search_signals.sql"),
+    ),
+    (
+        "0006_search_relaxed.sql",
+        include_str!("../sql/migrations/0006_search_relaxed.sql"),
+    ),
+    (
+        "0007_search_weights.sql",
+        include_str!("../sql/migrations/0007_search_weights.sql"),
+    ),
 ];
 
 /// Разбирает встроенные миграции и проверяет, что версии не дублируются.

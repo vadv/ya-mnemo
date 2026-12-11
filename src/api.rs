@@ -1080,6 +1080,10 @@ struct SearchResponse {
     /// Сколько разных документов задела выдача: три чанка одного файла — это
     /// одно место и три источника, и их нельзя путать.
     doc_count: usize,
+    /// Точных совпадений нет: FTS пуст и лучший cosine ниже порога. Выдача при
+    /// этом не пустая — dense-ветка всегда возвращает ближайшие чанки, — но они
+    /// не ответ на запрос.
+    weak: bool,
     items: Vec<SearchItem>,
 }
 
@@ -1098,6 +1102,14 @@ struct SearchItem {
     /// Полный Markdown чанка, не snippet (§10).
     markdown: String,
     tokens: i32,
+    /// Слияние RRF: 60/(60+ранг) по каждой ветви, максимум 2.
+    score: f64,
+    /// Cosine с запросом (1 — совпадение); null, если чанк нашла только FTS.
+    dense_cos: Option<f64>,
+    /// Ранг в dense-ветви; null, если чанка там нет.
+    dense_rank: Option<i32>,
+    /// Ранг в FTS-ветви; null — лексического совпадения нет.
+    fts_rank: Option<i32>,
 }
 
 #[utoipa::path(
@@ -1181,8 +1193,8 @@ async fn search(
     let rows = client
         .query(
             "select chunk_id, chunk_no, document_key, generation, heading_path, tokens, markdown,
-                    doc_status, doc_updated_at
-             from hybrid_search($1, $2, $3::text::vector, $4, 60, 50, $5, $6)",
+                    doc_status, doc_updated_at, dense_rank, fts_rank, score, dense_cos
+             from hybrid_search($1, $2, $3::text::vector, $4, 60, 200, $5, $6)",
             &[
                 &bank,
                 &req.query,
@@ -1201,7 +1213,7 @@ async fn search(
     let mut used: i64 = 0;
     for r in rows.iter() {
         let tokens: i32 = r.get(5);
-        // Первый чанк добавляется всегда, остальные — пока влезает в бюджет.
+        // Первый чанк добавляется всегда, остальные — пока влезают в бюджет.
         if !items.is_empty() && used + tokens as i64 > budget {
             break;
         }
@@ -1216,11 +1228,24 @@ async fn search(
             heading_path: r.get(4),
             markdown: r.get(6),
             tokens,
+            dense_rank: r.get(9),
+            fts_rank: r.get(10),
+            score: r.get(11),
+            dense_cos: r.get(12),
         });
     }
     // Результат ограничен бюджетом, если бюджет был превышен одним чанком или
     // хвост выдачи отброшен.
     let truncated = used > budget || items.len() < rows.len();
+
+    // Точных совпадений нет: лексика не нашла ничего, а ближайший чанк по
+    // смыслу не дотягивает до порога.
+    let best_cos = items
+        .iter()
+        .filter_map(|i| i.dense_cos)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let weak =
+        !items.is_empty() && !items.iter().any(|i| i.fts_rank.is_some()) && best_cos < s.weak_cos;
 
     let ms = t.ok();
     tracing::info!(
@@ -1231,6 +1256,7 @@ async fn search(
         returned = items.len(),
         returned_tokens = used,
         truncated,
+        weak,
         latency_ms = ms,
         "поиск выполнен"
     );
@@ -1239,6 +1265,7 @@ async fn search(
         query: req.query,
         returned_tokens: used,
         truncated,
+        weak,
         doc_count: {
             let mut keys: Vec<&str> = items.iter().map(|i| i.document_key.as_str()).collect();
             keys.sort_unstable();

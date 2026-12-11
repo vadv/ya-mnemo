@@ -17,8 +17,8 @@ pub fn bench(o: &Opts) -> anyhow::Result<()> {
     if !o.json {
         println!("загрузка модели: {:.0} ms", load.as_millis());
         println!(
-            "{:<12} {:>8} {:>10} {:>10} {:>12}",
-            "случай", "tokens", "p50 (ms)", "прогон", "tok/s"
+            "{:<12} {:>8} {:>10} {:>12}",
+            "случай", "tokens", "p50 (ms)", "tok/s"
         );
     }
     for (name, text) in cases {
@@ -38,7 +38,7 @@ pub fn bench(o: &Opts) -> anyhow::Result<()> {
             "case": name, "tokens": tokens, "p50_ms": p50, "runs": 3, "tokens_per_s": tps
         }));
         if !o.json {
-            println!("{name:<10} {tokens:>8} {p50:>10.1} {:>10} {tps:>12.1}", "3");
+            println!("{name:<12} {tokens:>8} {p50:>10.1} {tps:>12.1}");
         }
     }
     if o.json {
@@ -140,6 +140,7 @@ pub fn check(o: &Opts) -> anyhow::Result<()> {
         println!("инвариантность к паддингу: cos(alone, in batch) = {pad1:.9} / {pad3:.9}");
         println!();
         println!("cross-lingual и тематическая связность:");
+        println!("  {:<42} cos", "пара");
         for (name, c) in pairs {
             println!("  {name:<42} {c:+.4}");
         }
@@ -147,7 +148,7 @@ pub fn check(o: &Opts) -> anyhow::Result<()> {
             println!("{}", render::ok("инварианты пройдены", color));
         } else {
             for f in &failed {
-                println!("{}", render::err(&format!("ПРОВАЛ: {f}"), color));
+                println!("{}", render::err(&format!("не пройдено: {f}"), color));
             }
         }
     }

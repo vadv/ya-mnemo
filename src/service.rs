@@ -20,6 +20,9 @@ pub struct AppState {
     /// Настройки, нужные обработчикам: лимиты нарезки и admission control.
     pub min_tokens: usize,
     pub max_tokens: usize,
+    /// Порог cosine, ниже которого выдача без лексических совпадений считается
+    /// неточной (см. `Config::weak_cos`).
+    pub weak_cos: f64,
     pub(crate) max_pending_documents: i64,
     pub(crate) embed_batch_size: usize,
     pub(crate) cpu_threads: usize,
@@ -214,6 +217,7 @@ async fn boot(cfg: &Config, ph: &mut obs::Phases) -> anyhow::Result<()> {
         ready: AtomicBool::new(false),
         min_tokens: cfg.min_tokens(),
         max_tokens: cfg.max_tokens(),
+        weak_cos: cfg.weak_cos(),
         max_pending_documents: cfg.max_pending_documents(),
         embed_batch_size: cfg.embed_batch_size(),
         cpu_threads: cfg.cpu_threads,
