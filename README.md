@@ -153,6 +153,9 @@ ADMIN="Authorization: Bearer mnemo_8f14c2e0a7b9d3..."
 curl -s -X POST localhost:8090/v1/banks -H "$ADMIN" -H 'content-type: application/json' \
   -d '{"key":"demo"}'                                # {"key":"demo"}
 
+# то же из CLI: create-bank / list-banks / delete-bank (удаление каскадное)
+mnemo admin create-bank demo
+
 # ключ для этого банка
 curl -s -X POST localhost:8090/v1/admin/keys -H "$ADMIN" -H 'content-type: application/json' \
   -d '{"scope":"bank","bank":"demo","label":"агент поддержки"}'
@@ -218,11 +221,11 @@ mnemo ingest --corpus ~/wiki
 | Повседневные | `serve` | запустить HTTP-сервис (API + очередь + поиск) |
 | | `ingest` | загрузить корпус Markdown в базу знаний |
 | | `search` | найти по смыслу, в том числе между языками |
-| | `admin` | выдать/посмотреть/отозвать API-ключи |
+| | `admin` | банки и ключи: создать/посмотреть/удалить |
 | Диагностика | `check` | модель здорова: инварианты и cross-lingual |
 | | `bench` | как быстро: латентность кодирования на CPU |
 
-`--json` (`search`, `admin list-keys`, `check`, `bench`, `ingest`) — машинный
+`--json` (`search`, `admin list-keys`, `admin list-banks`, `check`, `bench`, `ingest`) — машинный
 вывод: данные в stdout, прогресс и подсказки в stderr. Цвет включается только в TTY:
 `NO_COLOR` или `--no-color` выключают, `--color` форсирует. Коды возврата: 0 — успех,
 1 — ошибка, 2 — неверное использование (неизвестный флаг или команда), 3 — провал
@@ -333,7 +336,7 @@ mnemo ingest --corpus /srv/corpus
 `--limit N` (сколько файлов). Границы чанков задаёт конфиг сервиса (`min_tokens`,
 `max_tokens`).
 Прогресс `[i/N]` идёт в stderr, `--json` — итоговая сводка объектом.
-Банки должны быть созданы заранее админским ключом.
+Банки создаются заранее админским ключом: `mnemo admin create-bank <key>`.
 
 ## Эндпоинты
 
@@ -384,9 +387,18 @@ mnemo ingest --corpus /srv/corpus
 
 В `pi-extension/` — расширение для pi: поиск, выкачка документа, список
 изменений за период и загрузка, плюс навык, говорящий модели, когда в базу обращаться.
-Ставится `install.sh` **внутрь чужого репозитория** — ничего в `~/.pi` и `~/.agents` не
-трогается: банк, адрес и ключ проекта живут в его `.pi/mnemo.json`. Почему ключ не в
-переменных окружения — в `pi-extension/README.md`.
+Ставится одной командой **внутрь чужого репозитория**:
+
+```sh
+cd /path/to/agent-repo
+mnemo install-ext chatops   # имя банка обязательно; нужен админский ключ в конфиге CLI
+```
+
+Файлы расширения зашиты в бинарник; команда создаёт банк (если нет), выдаёт
+банковский ключ и пишет `.pi/mnemo.json` (600, добавляется в `.gitignore`).
+Ничего в `~/.pi` и `~/.agents` не трогается. Повторный запуск обновляет файлы
+и сохраняет валидный конфиг. Почему ключ не в переменных окружения —
+в `pi-extension/README.md`.
 
 ## Тесты
 

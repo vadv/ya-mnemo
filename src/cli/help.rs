@@ -9,14 +9,25 @@ pub fn help(cmd: &str) {
     let dim = |s: &str| render::meta(s, color);
     match cmd {
         "serve" => {
-            println!("{}", render::rule("mnemo serve — запустить HTTP-сервис", color));
-            println!("API + очередь обработки документов + поиск. К нему подключаются агент и CLI.\n");
+            println!(
+                "{}",
+                render::rule("mnemo serve — запустить HTTP-сервис", color)
+            );
+            println!(
+                "API + очередь обработки документов + поиск. К нему подключаются агент и CLI.\n"
+            );
             println!("использование: mnemo serve [--config FILE]");
             println!("  --config, -c FILE   конфиг (по умолчанию mnemo.toml)\n");
-            println!("{}", dim("пример: mnemo serve --config /ya-mnemo/etc/mnemo.toml"));
+            println!(
+                "{}",
+                dim("пример: mnemo serve --config /ya-mnemo/etc/mnemo.toml")
+            );
         }
         "ingest" => {
-            println!("{}", render::rule("mnemo ingest — загрузить корпус в базу знаний", color));
+            println!(
+                "{}",
+                render::rule("mnemo ingest — загрузить корпус в базу знаний", color)
+            );
             println!("Markdown → чанки → векторы → индекс. Без этого искать нечего.\n");
             println!("использование: mnemo ingest --corpus DIR [--bank B] [--limit N]");
             println!("  --corpus DIR        каталог с .md (обязателен)");
@@ -24,7 +35,10 @@ pub fn help(cmd: &str) {
             println!("  --limit N           только первые N файлов");
             println!("  --url URL --key K   адрес сервиса, если не из конфига");
             println!("  --json              итоговая сводка объектом\n");
-            println!("{}", dim("пример: mnemo ingest --corpus ./docs --bank docs"));
+            println!(
+                "{}",
+                dim("пример: mnemo ingest --corpus ./docs --bank docs")
+            );
         }
         "search" => {
             println!("{}", render::rule("mnemo search — найти по смыслу", color));
@@ -35,25 +49,64 @@ pub fn help(cmd: &str) {
             println!("  --url URL --key K   адрес сервиса, если не из конфига");
             println!("  --json              результат объектом (те же поля, что у HTTP API)\n");
             println!("примеры:");
-            println!("{}", dim("  mnemo search \"как настроить репликацию\" --limit 5"));
-            println!("{}", dim("  mnemo search --json \"pooler\" | jq '.items[0].markdown'"));
+            println!(
+                "{}",
+                dim("  mnemo search \"как настроить репликацию\" --limit 5")
+            );
+            println!(
+                "{}",
+                dim("  mnemo search --json \"pooler\" | jq '.items[0].markdown'")
+            );
         }
         "admin" => {
-            println!("{}", render::rule("mnemo admin — API-ключи", color));
-            println!("Выдать, посмотреть, отозвать. Ключ показывается один раз.\n");
-            println!("использование: mnemo admin create-key [--scope admin|bank] [--bank B] [--label L]");
+            println!("{}", render::rule("mnemo admin — банки и API-ключи", color));
+            println!("Банки: создать/посмотреть/удалить (каскадно). Ключи: выдать/отозвать, ключ показывается один раз.\n");
+            println!("использование: mnemo admin create-bank KEY");
+            println!("               mnemo admin list-banks [--json]");
+            println!("               mnemo admin delete-bank KEY   (удаляет документы и чанки, необратимо)");
+            println!(
+                "               mnemo admin create-key [--scope admin|bank] [--bank B] [--label L]"
+            );
             println!("               mnemo admin list-keys [--json]");
             println!("               mnemo admin revoke-key UUID");
             println!("  --scope admin|bank  область ключа (по умолчанию admin)");
             println!("  --bank, -b B        банк для bank-ключа");
             println!("  --label L           человекочитаемая метка");
-            println!("  --json              list-keys объектом\n");
-            println!("{}", dim("первый ключ, пока сервиса нет: mnemo admin create-key --db URL --scope admin"));
-            println!("{}", dim("пример: mnemo admin create-key --scope bank --bank docs --label 'агент поддержки'"));
+            println!("  --json              list-keys / list-banks объектом\n");
+            println!(
+                "{}",
+                dim("первый ключ, пока сервиса нет: mnemo admin create-key --db URL --scope admin")
+            );
+            println!("{}", dim("примеры:"));
+            println!(
+                "{}",
+                dim("  mnemo admin create-bank docs && mnemo admin list-banks")
+            );
+            println!(
+                "{}",
+                dim("  mnemo admin create-key --scope bank --bank docs --label 'агент поддержки'")
+            );
+        }
+        "install-ext" => {
+            println!(
+                "{}",
+                render::rule(
+                    "mnemo install-ext — поставить pi-расширение в репозиторий",
+                    color
+                )
+            );
+            println!("Файлы расширения зашиты в бинарник. Готовит банк, выдаёт банковский ключ\nи пишет .pi/mnemo.json (600). Ничего вне репозитория не трогается.\n");
+            println!("использование: mnemo install-ext BANK [--dir REPO] [--url URL --key K]");
+            println!("  BANK                имя банка (создаётся, если нет; нужен админский ключ)");
+            println!("  --dir REPO          корень репозитория (иначе: вверх от cwd до .git/.pi)");
+            println!("  --url URL --key K   адрес и админский ключ, если не из конфига\n");
+            println!("{}", dim("пример: mnemo install-ext chatops"));
         }
         "check" => {
             println!("{}", render::rule("mnemo check — модель здорова?", color));
-            println!("Инварианты векторов и cross-lingual связность. Прогоняйте после установки.\n");
+            println!(
+                "Инварианты векторов и cross-lingual связность. Прогоняйте после установки.\n"
+            );
             println!("использование: mnemo check [--model DIR] [--json]");
             println!("код возврата 3, если инварианты провалены");
         }
@@ -63,18 +116,24 @@ pub fn help(cmd: &str) {
             println!("использование: mnemo bench [--model DIR] [--json]");
         }
         _ => {
-            println!("mnemo {} — база знаний для AI-агентов: Markdown → поиск по смыслу\n", env!("CARGO_PKG_VERSION"));
+            println!(
+                "mnemo {} — база знаний для AI-агентов: Markdown → поиск по смыслу\n",
+                env!("CARGO_PKG_VERSION")
+            );
             println!("использование: mnemo КОМАНДА [флаги]      mnemo КОМАНДА --help — подробнее");
             println!("{}", render::rule("Повседневные", color));
             println!("  serve     запустить HTTP-сервис (API + очередь + поиск)");
             println!("  ingest    загрузить корпус Markdown в базу знаний");
             println!("  search    найти по смыслу, в том числе между языками");
-            println!("  admin     выдать/посмотреть/отозвать API-ключи");
+            println!("  admin     банки и API-ключи: создать/посмотреть/удалить");
+            println!("  install-ext  поставить pi-расширение в репозиторий (банк + ключ)");
             println!("{}", render::rule("Диагностика", color));
             println!("  check     модель здорова? инварианты и cross-lingual");
             println!("  bench     как быстро? латентность кодирования на CPU");
             println!("общие: --color / --no-color   цвет (по умолчанию в TTY; NO_COLOR уважается)");
-            println!("       --json                 машинный вывод: search, admin list-keys,");
+            println!(
+                "       --json                 машинный вывод: search, admin list-keys/list-banks,"
+            );
             println!("                              check, bench, ingest");
             println!("{}", dim("реквизиты: ~/.config/mnemo/config.toml или --url/--key; первый ключ: admin create-key --db URL"));
             println!("{}", dim("коды возврата: 0 успех, 1 ошибка, 2 неверное использование, 3 провал инвариантов check"));

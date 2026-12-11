@@ -44,7 +44,9 @@ pub fn bench(o: &Opts) -> anyhow::Result<()> {
     if o.json {
         println!(
             "{}",
-            serde_json::to_string(&serde_json::json!({ "load_ms": load.as_millis(), "cases": results }))?
+            serde_json::to_string(
+                &serde_json::json!({ "load_ms": load.as_millis(), "cases": results })
+            )?
         );
     }
     Ok(())

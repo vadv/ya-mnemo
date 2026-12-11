@@ -408,7 +408,6 @@ pub async fn wait_ready(
 
 use tower::ServiceExt as _;
 
-
 /// Приёмочные тесты сериализуются: все они работают с одной тестовой базой,
 /// и параллельный `cargo test` обрезал бы чужие строки в таблице.
 static DB_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());

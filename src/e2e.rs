@@ -12,9 +12,7 @@
 
 use axum::http::StatusCode;
 
-use crate::testing::{
-    boot_without_model, db_lock, test_database_url_strict, wait_ready, Fake,
-};
+use crate::testing::{boot_without_model, db_lock, test_database_url_strict, wait_ready, Fake};
 
 #[tokio::test]
 async fn upload_becomes_searchable_without_a_model() {
@@ -83,7 +81,10 @@ async fn upload_becomes_searchable_without_a_model() {
         app.upload("e2e", "backup/wal.md", &other).await,
         StatusCode::ACCEPTED
     );
-    assert_ne!(crate::migrate::sha256(md.as_bytes()), crate::migrate::sha256(other.as_bytes()));
+    assert_ne!(
+        crate::migrate::sha256(md.as_bytes()),
+        crate::migrate::sha256(other.as_bytes())
+    );
     wait_ready(
         &state,
         "e2e",

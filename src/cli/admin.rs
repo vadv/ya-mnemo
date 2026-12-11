@@ -1,16 +1,31 @@
-//! Ключи доступа: через API; первый админский ключ — прямо в базу (§10).
+//! Банки и ключи доступа: через API; первый админский ключ — прямо в базу (§10).
 
 use crate::{cli, db, render, Opts};
 
-/// `mnemo admin create-key | list-keys | revoke-key` — выдача и отзыв ключей.
+/// `mnemo admin create-bank | list-banks | delete-bank | create-key | list-keys | revoke-key`.
 ///
 /// По умолчанию всё идёт через API с ключом из `~/.config/mnemo/config.toml`: база
 /// прикладному пользователю не нужна. Прямой путь в базу остаётся один — первый
 /// админский ключ, и только когда `--db` передан явно (§10: у сервиса нет
 /// ни bootstrap-токена, ни ключа по умолчанию).
 pub async fn cmd(o: &Opts) -> anyhow::Result<()> {
-    if o.json && o.positional.first().map(String::as_str) != Some("list-keys") {
-        eprintln!("{}", render::err("--json поддерживает только admin list-keys", render::decide(None)));
+    if o.positional.is_empty() {
+        crate::cli::help::help("admin");
+        return Ok(());
+    }
+    if o.json
+        && !matches!(
+            o.positional.first().map(String::as_str),
+            Some("list-keys") | Some("list-banks")
+        )
+    {
+        eprintln!(
+            "{}",
+            render::err(
+                "--json поддерживает только admin list-keys и list-banks",
+                render::decide(None)
+            )
+        );
         std::process::exit(2);
     }
     // Явный --db важнее конфига: иначе «первый ключ» уходит в чужой сервис, а
@@ -124,8 +139,69 @@ async fn admin_via_api(cred: &cli::Credentials, o: &Opts) -> anyhow::Result<()> 
             )?;
             eprintln!("{}", render::ok(&format!("ключ {id} отозван"), color));
         }
+        "create-bank" => {
+            let bank = o.positional.get(1).ok_or_else(|| {
+                anyhow::anyhow!("нужен ключ банка: mnemo admin create-bank <key>")
+            })?;
+            let body = serde_json::json!({ "key": bank });
+            let (status, _) = cli::call_status(
+                "POST",
+                &format!("{}/v1/banks", base.trim_end_matches('/')),
+                key,
+                Some(("application/json", body.to_string())),
+            )?;
+            let msg = if status == 201 {
+                format!("банк {bank} создан")
+            } else {
+                format!("банк {bank} уже существует")
+            };
+            eprintln!("{}", render::ok(&msg, color));
+        }
+        "list-banks" => {
+            let res = cli::call(
+                "GET",
+                &format!("{}/v1/banks", base.trim_end_matches('/')),
+                key,
+                None,
+            )?;
+            if o.json {
+                println!("{}", serde_json::to_string(&res)?);
+                return Ok(());
+            }
+            let rows = res["banks"].as_array().cloned().unwrap_or_default();
+            if rows.is_empty() {
+                eprintln!("банков нет; создайте первый: mnemo admin create-bank <key>");
+            }
+            for b in &rows {
+                let n = |f: &str| b[f].as_i64().unwrap_or(0);
+                println!(
+                    "{:<20} готово {:>5}  в очереди {:>4}  с ошибкой {:>4}  чанков {:>6}  токенов {:>9}",
+                    b["key"].as_str().unwrap_or("-"),
+                    n("ready_documents"),
+                    n("queued_documents"),
+                    n("failed_documents"),
+                    n("chunks"),
+                    n("tokens")
+                );
+            }
+        }
+        "delete-bank" => {
+            let bank = o.positional.get(1).ok_or_else(|| {
+                anyhow::anyhow!("нужен ключ банка: mnemo admin delete-bank <key>")
+            })?;
+            // Каскад: документы и чанки банка удаляются вместе с ним, необратимо.
+            cli::call("DELETE", &cli::bank_url(base, bank), key, None)?;
+            eprintln!(
+                "{}",
+                render::ok(
+                    &format!("банк {bank} удалён вместе с документами и чанками"),
+                    color
+                )
+            );
+        }
         other => anyhow::bail!(
-            "неизвестная команда admin: {other} (create-key | list-keys | revoke-key)"
+            "неизвестная команда admin: {other} \
+             (create-bank | list-banks | delete-bank | create-key | list-keys | revoke-key)"
         ),
     }
     Ok(())
@@ -157,7 +233,7 @@ async fn admin_via_db(o: &Opts) -> anyhow::Result<()> {
             );
         }
         other => anyhow::bail!(
-            "неизвестная команда admin: {other} (create-key; list-keys и revoke-key — через API)"
+            "неизвестная команда admin: {other} (create-key; банки и остальные операции — через API)"
         ),
     }
     Ok(())
@@ -171,26 +247,36 @@ mod tests {
         v.iter().map(|s| s.to_string()).collect()
     }
 
-#[test]
-fn key_request_validates_scope_and_bank() {
-    let o = Opts::parse("admin", &args(&["create-key"])).unwrap();
-    let (scope, bank, _, admin) = key_request(&o).unwrap();
-    assert_eq!((scope.as_str(), bank, admin), ("admin", None, true));
-    let o = Opts::parse(
-        "admin",
-        &args(&["create-key", "--scope", "bank", "--bank", "demo"]),
-    )
-    .unwrap();
-    assert!(key_request(&o).is_ok());
-    // bank без банка, admin с банком, мусорный scope — отказы на обоих путях.
-    for bad in [
-        vec!["create-key", "--scope", "bank"],
-        vec!["create-key", "--bank", "demo"],
-        vec!["create-key", "--scope", "root"],
-    ] {
-        let o = Opts::parse("admin", &args(&bad)).unwrap();
-        assert!(key_request(&o).is_err(), "ожидался отказ: {bad:?}");
+    #[test]
+    fn bank_subcommands_parse() {
+        let o = Opts::parse("admin", &args(&["create-bank", "demo"])).unwrap();
+        assert_eq!(
+            o.positional,
+            vec!["create-bank".to_string(), "demo".to_string()]
+        );
+        assert!(Opts::parse("admin", &args(&["list-banks", "--json"])).is_ok());
+        assert!(Opts::parse("admin", &args(&["delete-bank", "demo"])).is_ok());
+    }
+
+    #[test]
+    fn key_request_validates_scope_and_bank() {
+        let o = Opts::parse("admin", &args(&["create-key"])).unwrap();
+        let (scope, bank, _, admin) = key_request(&o).unwrap();
+        assert_eq!((scope.as_str(), bank, admin), ("admin", None, true));
+        let o = Opts::parse(
+            "admin",
+            &args(&["create-key", "--scope", "bank", "--bank", "demo"]),
+        )
+        .unwrap();
+        assert!(key_request(&o).is_ok());
+        // bank без банка, admin с банком, мусорный scope — отказы на обоих путях.
+        for bad in [
+            vec!["create-key", "--scope", "bank"],
+            vec!["create-key", "--bank", "demo"],
+            vec!["create-key", "--scope", "root"],
+        ] {
+            let o = Opts::parse("admin", &args(&bad)).unwrap();
+            assert!(key_request(&o).is_err(), "ожидался отказ: {bad:?}");
+        }
     }
 }
-}
-

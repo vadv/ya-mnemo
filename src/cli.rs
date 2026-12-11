@@ -9,6 +9,7 @@ pub mod admin;
 pub mod diag;
 pub mod help;
 pub mod ingest;
+pub mod install;
 pub mod search;
 
 use std::path::PathBuf;
@@ -90,15 +91,27 @@ pub fn call(
     key: &str,
     body: Option<(&str, String)>,
 ) -> anyhow::Result<serde_json::Value> {
+    Ok(call_status(method, url, key, body)?.1)
+}
+
+/// То же со статусом: create-bank различает «создан» (201) и «уже существует» (200).
+pub fn call_status(
+    method: &str,
+    url: &str,
+    key: &str,
+    body: Option<(&str, String)>,
+) -> anyhow::Result<(u16, serde_json::Value)> {
     let auth = format!("Bearer {key}");
     let mut res = match (method, body) {
-        ("GET", None) => ureq::get(url).header("authorization", auth).call()?,
-        ("DELETE", None) => ureq::delete(url).header("authorization", auth).call()?,
-        ("POST", Some((mime, body))) => ureq::post(url)
+        ("GET", None) => agent().get(url).header("authorization", auth).call()?,
+        ("DELETE", None) => agent().delete(url).header("authorization", auth).call()?,
+        ("POST", Some((mime, body))) => agent()
+            .post(url)
             .header("authorization", auth)
             .header("content-type", mime)
             .send(body)?,
-        ("PUT", Some((mime, body))) => ureq::put(url)
+        ("PUT", Some((mime, body))) => agent()
+            .put(url)
             .header("authorization", auth)
             .header("content-type", mime)
             .send(body)?,
@@ -107,29 +120,82 @@ pub fn call(
     let status = res.status().as_u16();
     let text = res.body_mut().read_to_string()?;
     if status >= 400 {
-        anyhow::bail!("{method} {url} → {status}: {}", text.trim());
+        // Сообщение API, а не голое «http status: 404»: код нужен подсказкам.
+        let e = serde_json::from_str::<serde_json::Value>(&text).ok();
+        let code = e
+            .as_ref()
+            .and_then(|v| v["error"]["code"].as_str())
+            .unwrap_or("http_error");
+        let msg = e
+            .as_ref()
+            .and_then(|v| v["error"]["message"].as_str())
+            .unwrap_or(text.trim());
+        anyhow::bail!("{method} {url} → {status} {code}: {msg}");
     }
-    Ok(serde_json::from_str(&text).unwrap_or_default())
+    Ok((status, serde_json::from_str(&text).unwrap_or_default()))
+}
+
+/// Общий агент: 4xx/5xx не превращаются в ошибку ureq — статус и тело API
+/// разбираем сами, иначе вместо сообщения сервиса виден «http status: 404».
+fn agent() -> &'static ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build()
+            .new_agent()
+    })
+}
+
+/// Ключ банка в пути: кодируем как один сегмент.
+pub fn bank_url(base_url: &str, bank: &str) -> String {
+    format!(
+        "{}/v1/banks/{}",
+        base_url.trim_end_matches('/'),
+        esc_path(bank)
+    )
+}
+
+/// Percent-encoding сегмента пути: неэкранированные — только "безопасные".
+pub fn esc_path(s: &str) -> String {
+    s.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
 }
 
 /// Ключ документа в пути: слэши — часть ключа, кодируем каждый сегмент отдельно.
 pub fn doc_url(base_url: &str, bank: &str, key: &str) -> String {
-    // Слэш — часть ключа, поэтому кодируем посегментно; неэкранированные — только "безопасные".
-    let esc = |s: &str| {
-        s.bytes()
-            .map(|b| {
-                if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
-                    (b as char).to_string()
-                } else {
-                    format!("%{b:02X}")
-                }
-            })
-            .collect::<String>()
-    };
+    // Слэш — часть ключа документа, поэтому кодируем посегментно.
     format!(
         "{}/v1/banks/{}/documents/{}",
         base_url.trim_end_matches('/'),
-        esc(bank),
-        key.split('/').map(esc).collect::<Vec<_>>().join("/")
+        esc_path(bank),
+        key.split('/').map(esc_path).collect::<Vec<_>>().join("/")
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn urls_escape_segments() {
+        assert_eq!(bank_url("http://x/", "demo"), "http://x/v1/banks/demo");
+        assert_eq!(bank_url("http://x", "a b"), "http://x/v1/banks/a%20b");
+        // слэш — часть ключа документа, но не банка
+        assert_eq!(
+            doc_url("http://x", "demo", "hr/leave.md"),
+            "http://x/v1/banks/demo/documents/hr/leave.md"
+        );
+        assert_eq!(
+            doc_url("http://x", "demo", "a b.md"),
+            "http://x/v1/banks/demo/documents/a%20b.md"
+        );
+    }
 }

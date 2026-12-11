@@ -29,7 +29,13 @@ pub async fn cmd(o: &Opts) -> anyhow::Result<()> {
     let items = res["items"].as_array().cloned().unwrap_or_default();
     if items.is_empty() {
         println!("ничего не найдено");
-        println!("{}", render::meta("подсказка: проверьте --bank и что корпус загружен (mnemo ingest)", render::decide(color)));
+        println!(
+            "{}",
+            render::meta(
+                "подсказка: проверьте --bank и что корпус загружен (mnemo ingest)",
+                render::decide(color)
+            )
+        );
         return Ok(());
     }
     println!("запрос: {text}");

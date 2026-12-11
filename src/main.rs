@@ -67,7 +67,10 @@ async fn main() {
         Err(msg) => {
             let color = render::decide(None);
             eprintln!("{}", render::err(&msg, color));
-            eprintln!("{}", render::meta(&format!("подсказка: mnemo {cmd} --help"), color));
+            eprintln!(
+                "{}",
+                render::meta(&format!("подсказка: mnemo {cmd} --help"), color)
+            );
             std::process::exit(2);
         }
     };
@@ -79,9 +82,13 @@ async fn main() {
         "ingest" => cli::ingest::cmd(&o).await,
         "search" => cli::search::cmd(&o).await,
         "admin" => cli::admin::cmd(&o).await,
+        "install-ext" => cli::install::cmd(&o).await,
         _ => {
             let color = render::decide(None);
-            eprintln!("{}", render::err(&format!("неизвестная команда: {cmd}"), color));
+            eprintln!(
+                "{}",
+                render::err(&format!("неизвестная команда: {cmd}"), color)
+            );
             eprintln!("{}", render::meta("подсказка: mnemo --help", color));
             std::process::exit(2);
         }
@@ -106,6 +113,8 @@ struct Opts {
     bank: Option<String>,
     limit: Option<usize>,
     corpus: Option<PathBuf>,
+    /// --dir: корень репозитория для install-ext (иначе ищется вверх от cwd).
+    dir: Option<PathBuf>,
     config: Option<PathBuf>,
     /// Адрес сервиса: если задан, CLI работает по сети и не грузит модель.
     url: Option<String>,
@@ -132,6 +141,7 @@ impl Opts {
             bank: None,
             limit: None,
             corpus: None,
+            dir: None,
             config: None,
             url: None,
             key: None,
@@ -176,6 +186,7 @@ impl Opts {
                 "--bank" | "-b" => o.bank = Some(value()?),
                 "--limit" => o.limit = Some(num(a, &value()?)?),
                 "--corpus" => o.corpus = Some(PathBuf::from(value()?)),
+                "--dir" => o.dir = Some(PathBuf::from(value()?)),
                 "--scope" => o.scope = Some(value()?),
                 "--label" => o.label = Some(value()?),
                 "--config" | "-c" => o.config = Some(PathBuf::from(value()?)),
@@ -203,7 +214,10 @@ fn allowed_flags(cmd: &str) -> &'static [&'static str] {
             "--corpus", "--bank", "-b", "--limit", "--url", "--key", "--json",
         ],
         "search" => &["--bank", "-b", "--limit", "--url", "--key", "--json"],
-        "admin" => &["--scope", "--bank", "-b", "--label", "--url", "--key", "--db", "--json"],
+        "admin" => &[
+            "--scope", "--bank", "-b", "--label", "--url", "--key", "--db", "--json",
+        ],
+        "install-ext" => &["--dir", "--url", "--key"],
         "check" | "bench" => &["--model", "--json"],
         _ => &[],
     }
@@ -236,6 +250,10 @@ fn error_hint(e: &anyhow::Error) -> Option<&'static str> {
         .to_lowercase();
     if text.contains("refused") || text.contains("timed out") || text.contains("timeout") {
         Some("подсказка: сервис запущен? mnemo serve --config FILE, либо проверьте --url")
+    } else if text.contains("forbidden") {
+        Some("подсказка: операция требует админского ключа (scope=admin)")
+    } else if text.contains("bank_not_found") {
+        Some("подсказка: банк создаётся админским ключом: mnemo admin create-bank <key>")
     } else if text.contains("safetensors") || text.contains("tokenizer") || text.contains("model") {
         Some("подсказка: веса модели нужны только check/bench; search и ingest ходят через сервис (--url/--key или ~/.config/mnemo/config.toml)")
     } else {
@@ -257,7 +275,10 @@ mod tests {
             .err()
             .expect("ожидалась ошибка использования");
         assert!(err.contains("--limt"), "ошибка должна называть флаг: {err}");
-        assert!(err.contains("--limit"), "ошибка должна перечислять допустимые: {err}");
+        assert!(
+            err.contains("--limit"),
+            "ошибка должна перечислять допустимые: {err}"
+        );
     }
 
     #[test]
@@ -303,5 +324,4 @@ mod tests {
         assert!(Opts::parse("check", &args(&["--json"])).is_ok());
         assert!(Opts::parse("bench", &args(&["--json"])).is_ok());
     }
-
 }
