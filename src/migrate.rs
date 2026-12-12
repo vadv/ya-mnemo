@@ -75,6 +75,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "0012_matched_terms.sql",
         include_str!("../sql/migrations/0012_matched_terms.sql"),
     ),
+    (
+        "0013_doc_dense_floor.sql",
+        include_str!("../sql/migrations/0013_doc_dense_floor.sql"),
+    ),
 ];
 
 /// Разбирает встроенные миграции и проверяет, что версии не дублируются.

@@ -220,6 +220,20 @@ fn validate_key(v: &str, what: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// Префикс пути — как шаблон `LIKE`, поэтому `%`, `_` и сам escape-символ в нём
+/// должны быть буквальными: `adpg_18/` иначе совпадёт и с `adpgx18/`. PostgreSQL
+/// по умолчанию берёт escape-символом `\`, поэтому отдельного `ESCAPE` в SQL не надо.
+fn escape_like_prefix(v: &str) -> String {
+    let mut out = String::with_capacity(v.len());
+    for c in v.chars() {
+        if matches!(c, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// Время из query-параметра: RFC3339 или просто дата. Ошибку отдаём как 400
 /// с именем параметра, а не как 500 от PostgreSQL.
 fn parse_ts(v: &str, name: &str) -> Result<time::OffsetDateTime, ApiError> {
@@ -259,5 +273,15 @@ mod tests {
         let res = ApiError::Saturated("ingest_saturated", "очередь полна".into()).into_response();
         assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(res.headers().contains_key("retry-after"));
+    }
+
+    #[test]
+    fn like_prefix_metacharacters_are_literal() {
+        assert_eq!(escape_like_prefix("wiki/"), "wiki/");
+        assert_eq!(escape_like_prefix("adpg_18/"), "adpg\\_18/");
+        assert_eq!(escape_like_prefix("a%b"), "a\\%b");
+        assert_eq!(escape_like_prefix("a\\b"), "a\\\\b");
+        // Обычный путь остаётся без изменений: длина та же, ничего не добавлено.
+        assert_eq!(escape_like_prefix(&"x".repeat(200)).len(), 200);
     }
 }

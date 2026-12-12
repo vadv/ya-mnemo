@@ -167,7 +167,8 @@ pub(super) async fn search(
         .as_deref()
         .map(|s| parse_ts(s, "since"))
         .transpose()?;
-    let prefix = req.path_prefix.as_deref();
+    // Префикс уходит в `LIKE`, поэтому метасимволы шаблона экранируются на входе.
+    let prefix = req.path_prefix.as_deref().map(super::escape_like_prefix);
     let rows = client
         .query(
             "select chunk_id, chunk_no, document_key, generation, heading_path, tokens, markdown,
@@ -179,7 +180,7 @@ pub(super) async fn search(
                 &req.query,
                 &crate::db::vector_literal(&qvec),
                 &limit,
-                &prefix,
+                &prefix.as_deref(),
                 &since,
             ],
         )

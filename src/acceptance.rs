@@ -752,10 +752,11 @@ async fn document_is_found_by_summary() {
         !terms.contains(&"zzzqqx"),
         "термина нет в банке, но он в списке: {body2}"
     );
-    // Чистый `key_summary` через API недостижим: чанковая dense-ветка всегда
-    // отдаёт ближайшие чанки, поэтому документ, у которого меньше 200 чанков в
-    // банке, попадёт в обе ветки. Проверяется то, что из этой недостижимости и
-    // следует: метаданные действительно проиндексированы.
+    // В этом банке метаданные проиндексированы, и проверка ниже это подтверждает.
+    // `matched_by` здесь не показатель: чистый `key_summary` возникает, когда чанки
+    // документа не попали в top-200 чанковой dense-ветки — на банке из 367 чанков это
+    // встречается, на маленьком нет. Значит происхождение проверяется по `doc_tsv`, а не
+    // по полю выдачи.
     let indexed: i64 = sql_i64(
         &state,
         "select count(*) from documents d join banks b on b.id = d.bank_id \
@@ -840,6 +841,40 @@ async fn empty_summary_is_rejected() {
         .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert!(body.contains("summary_empty"), "{body}");
+}
+
+/// Выжимка ограничена: длинная перетянула бы ранг документной ветки на себя.
+/// Лимит в байтах UTF-8, поэтому проверяется и кириллицей — она стоит по 2 байта.
+#[tokio::test]
+async fn oversized_summary_is_rejected() {
+    let url = db!();
+    let _guard = db_lock().await;
+
+    let app = boot(url).await;
+    assert_eq!(app.create_bank("longsum").await, StatusCode::CREATED);
+
+    let at_limit = "ы".repeat(1024); // ровно 2048 байт
+    let (status, body) = app
+        .post_json(
+            "/v1/banks/longsum/documents",
+            &format!(r##"{{"key":"a.md","summary":"{at_limit}","text":"# A\n\nТекст.\n"}}"##),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::ACCEPTED,
+        "на границе лимита отказывать не должен: {body}"
+    );
+
+    let over = "ы".repeat(1025); // 2050 байт
+    let (status, body) = app
+        .post_json(
+            "/v1/banks/longsum/documents",
+            &format!(r##"{{"key":"b.md","summary":"{over}","text":"# B\n\nТекст.\n"}}"##),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(body.contains("summary_too_long"), "{body}");
 }
 
 // ── Приём и отказы ──────────────────────────────────────────────────────────
