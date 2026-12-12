@@ -86,16 +86,33 @@ pub(super) async fn post_document(
     State(s): State<Arc<crate::service::AppState>>,
     id: axum::extract::Extension<crate::auth::Identity>,
     Path(bank): Path<String>,
-    Json(body): Json<DocumentBody>,
+    headers: axum::http::HeaderMap,
+    body: String,
 ) -> Result<impl IntoResponse, ApiError> {
+    // Голый markdown (контракт до key/summary/text) не ломаем: ключ у него в заголовке.
+    if !is_json_body(&headers) {
+        let key = headers
+            .get("x-document-key")
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| {
+                ApiError::BadRequest(
+                    "missing_document_key",
+                    "нужен заголовок X-Document-Key".into(),
+                )
+            })?
+            .to_string();
+        return ingest_document(s, &id, bank, key, None, body).await;
+    }
+    let body: DocumentBody =
+        serde_json::from_str(&body).map_err(|e| ApiError::BadRequest("bad_json", e.to_string()))?;
     let key = body
         .key
         .clone()
         .ok_or_else(|| ApiError::Unprocessable("missing_key", "в теле нужен key".into()))?;
-    ingest_document(s, &id, bank, key, body.summary, body.text).await
+    ingest_document(s, &id, bank, key, Some(body.summary), body.text).await
 }
 
-/// Тело — JSON с выжимкой и текстом; ключ берётся из пути.
+/// Тело — JSON с выжимкой и текстом; ключ берётся из пути. Голый markdown тоже принимается.
 #[utoipa::path(
     put, path = "/v1/banks/{bank}/documents/{key}",
     params(("bank" = String, Path), ("key" = String, Path)),
@@ -110,9 +127,23 @@ pub(super) async fn put_document(
     State(s): State<Arc<crate::service::AppState>>,
     id: axum::extract::Extension<crate::auth::Identity>,
     Path((bank, key)): Path<(String, String)>,
-    Json(body): Json<DocumentBody>,
+    headers: axum::http::HeaderMap,
+    body: String,
 ) -> Result<impl IntoResponse, ApiError> {
-    ingest_document(s, &id, bank, key, body.summary, body.text).await
+    if !is_json_body(&headers) {
+        return ingest_document(s, &id, bank, key, None, body).await;
+    }
+    let body: DocumentBody =
+        serde_json::from_str(&body).map_err(|e| ApiError::BadRequest("bad_json", e.to_string()))?;
+    ingest_document(s, &id, bank, key, Some(body.summary), body.text).await
+}
+
+/// JSON или старое тело-маркдаун: клиентов с голым markdown не отклоняем 415.
+fn is_json_body(headers: &axum::http::HeaderMap) -> bool {
+    headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("application/json"))
 }
 
 /// Тело записи документа.
@@ -193,7 +224,7 @@ pub(super) async fn ingest_document(
     id: &crate::auth::Identity,
     bank: String,
     key: String,
-    summary: String,
+    summary: Option<String>,
     text: String,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let t = obs::start("api_ingest_document");
@@ -202,18 +233,23 @@ pub(super) async fn ingest_document(
     validate_key(&bank, "bank")?;
     validate_key(&key, "key")?;
 
-    if summary.trim().is_empty() {
-        return Err(ApiError::Unprocessable(
-            "summary_empty",
-            "пустая summary не индексируется: по документу нельзя найти нечего".into(),
-        ));
-    }
-    if summary.len() > MAX_SUMMARY_BYTES {
-        return Err(ApiError::Unprocessable(
-            "summary_too_long",
-            format!("summary длинше {MAX_SUMMARY_BYTES} байт"),
-        ));
-    }
+    // Выжимки нет, когда клиент прислал голый markdown: чанковая ветка по такому документу
+    // работает, документная — спит. Отказ был бы регрессией для старых клиентов.
+    let summary = match summary {
+        Some(s) if s.trim().is_empty() => {
+            return Err(ApiError::Unprocessable(
+                "summary_empty",
+                "пустая summary не индексируется: по документу нельзя найти нечего".into(),
+            ))
+        }
+        Some(s) if s.len() > MAX_SUMMARY_BYTES => {
+            return Err(ApiError::Unprocessable(
+                "summary_too_long",
+                format!("summary длинше {MAX_SUMMARY_BYTES} байт"),
+            ))
+        }
+        other => other.unwrap_or_default(),
+    };
     if text.trim().is_empty() {
         return Err(ApiError::Unprocessable(
             "document_empty",
