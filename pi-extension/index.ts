@@ -231,16 +231,16 @@ export default function mnemoExtension(pi: ExtensionAPI) {
 		label: "mnemo: search",
 		description:
 			// Description платят токенами в каждом запросе, поэтому в нём только то, что меняет
-			// поведение: чем этот инструмент не является, как узнать промах и что делать дальше.
-			// Устройство (модель, RRF), перечисление полей и «когда звонить» (это уже в
-			// promptGuidelines) сюда не входят. И не входят сюда советы вида «повтори поиск
-			// другими словами»: на это у модели есть `matched_terms`, а совет живёт в SKILL.md.
-			"Search the project knowledge base — decisions, findings, runbooks — not the code. " +
-			"One element per document. " +
-			"Miss signals: weak true, few matched_terms or low cos means nothing matched for sure — " +
-			"the items are the nearest chunks, not an answer. " +
-			"snippet is a passage: truncated true means it was cut — mnemo_outline by that doc finds the " +
-			"rest, mnemo_get the whole text.",
+			// поведение: зачем этот инструмент, зачем в него писать, как узнать промах и где брать
+			// остальной текст. Petля «записал → нашёл» держится здесь намеренно: без неё поиск
+			// выглядит справочником, которым можно пренебречь и ответить по памяти.
+			// Устройство (модель, RRF), перечень полей и «когда звонить» (это в promptGuidelines)
+			// сюда не входят; советы вида «повтори другими словами» тоже — на это есть
+			// `matched_terms`, а сам совет живёт в SKILL.md.
+			"The project's knowledge base: what was decided and why, what was measured, how it is done " +
+			"here — not the code. What mnemo_put records is what you find here later. " +
+			"weak: true or few matched_terms means nothing matched for sure. " +
+			"snippet is a passage; mnemo_outline and mnemo_get give the rest.",
 		promptSnippet: "Search the project knowledge base (Russian or English query)",
 		promptGuidelines: [
 			"Use mnemo_search before answering questions about project history, decisions, vendor behaviour or past fixes — the knowledge base holds what the repository does not.",
