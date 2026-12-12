@@ -230,19 +230,18 @@ export default function mnemoExtension(pi: ExtensionAPI) {
 		name: "mnemo_search",
 		label: "mnemo: search",
 		description:
-			"Hybrid search over this project's knowledge base — BGE-M3 dense vectors plus full-text search, " +
-			"merged with RRF, so a Russian question finds English text and vice versa. " +
-			"Returns JSON — {found, weak, items:[{n, doc, chunk, tokens, cos, lexical, section, snippet, truncated}]}. " +
-			"cos is cosine similarity to the query (1 = identical); lexical says whether the words matched. " +
-			"weak true means nothing matched for sure — the items are only the nearest chunks, not an answer. " +
-			"matched_terms are the query words the bank contains: only a couple means no answer there, weak false or not. " +
-			"snippet is a passage, not the document: truncated true means the passage was cut, and " +
-			"mnemo_get with that doc gives the whole text. " +
-			"One element per document: if the answer is split across chunks, mnemo_outline by that doc finds the rest. " +
-			"Call this at the start of a non-trivial task: the bank holds what the repository does not — " +
-			"design notes, past decisions, corrections, vendor specifics. " +
-			"If nothing comes back, retry once with the domain vocabulary the documents would use rather " +
-			"than concluding the knowledge is absent.",
+			// Description платят токенами в каждом запросе, поэтому в нём только то, что меняет
+			// поведение: чем этот инструмент не является, как узнать промах и что делать дальше.
+			// Устройство (модель, RRF), перечисление полей и «когда звонить» (это уже в
+			// promptGuidelines) сюда не входят.
+			"Search the project knowledge base — decisions, findings, runbooks — not the code. " +
+			"One element per document. " +
+			"Miss signals: weak true, few matched_terms or low cos means nothing matched for sure — " +
+			"the items are the nearest chunks, not an answer. " +
+			"snippet is a passage: truncated true means it was cut — mnemo_outline by that doc finds the " +
+			"rest, mnemo_get the whole text. " +
+			"If nothing comes back, retry once with the vocabulary the documents themselves would use " +
+			"rather than concluding the knowledge is absent.",
 		promptSnippet: "Search the project knowledge base (Russian or English query)",
 		promptGuidelines: [
 			"Use mnemo_search before answering questions about project history, decisions, vendor behaviour or past fixes — the knowledge base holds what the repository does not.",
