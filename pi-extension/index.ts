@@ -233,15 +233,14 @@ export default function mnemoExtension(pi: ExtensionAPI) {
 			// Description платят токенами в каждом запросе, поэтому в нём только то, что меняет
 			// поведение: чем этот инструмент не является, как узнать промах и что делать дальше.
 			// Устройство (модель, RRF), перечисление полей и «когда звонить» (это уже в
-			// promptGuidelines) сюда не входят.
+			// promptGuidelines) сюда не входят. И не входят сюда советы вида «повтори поиск
+			// другими словами»: на это у модели есть `matched_terms`, а совет живёт в SKILL.md.
 			"Search the project knowledge base — decisions, findings, runbooks — not the code. " +
 			"One element per document. " +
 			"Miss signals: weak true, few matched_terms or low cos means nothing matched for sure — " +
 			"the items are the nearest chunks, not an answer. " +
 			"snippet is a passage: truncated true means it was cut — mnemo_outline by that doc finds the " +
-			"rest, mnemo_get the whole text. " +
-			"If nothing comes back, retry once with the vocabulary the documents themselves would use " +
-			"rather than concluding the knowledge is absent.",
+			"rest, mnemo_get the whole text.",
 		promptSnippet: "Search the project knowledge base (Russian or English query)",
 		promptGuidelines: [
 			"Use mnemo_search before answering questions about project history, decisions, vendor behaviour or past fixes — the knowledge base holds what the repository does not.",
