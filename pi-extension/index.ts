@@ -1,15 +1,6 @@
 /**
- * Расширение pi: база знаний mnemo.
- *
- * Пять инструментов: поиск, схема документа, выкачка целиком, список документов
- * (в том числе «что изменилось за период») и загрузка. Всё уходит в HTTP API
- * сервиса. Строки, которые читает модель, — на английском; комментарии —
- * по-русски, потому что читают их разработчики.
- *
- * Всё, что нужно агенту, живёт в его репозитории: банк, адрес и ключ — в
- * `.pi/mnemo.json`, само расширение — в `.pi/extensions/mnemo`. Ничего вне
- * проекта не читается и не пишется.
- * Настройка подробнее — в README.md рядом.
+ * Расширение pi: база знаний mnemo — пять инструментов поверх HTTP API сервиса.
+ * Строки, которые читает модель, — на английском; комментарии — по-русски.
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -48,16 +39,9 @@ function readJson(path: string): Settings {
 class MnemoError extends Error {}
 
 /**
- * Адрес, ключ и банк.
- *
- * Приоритет по каждому полю: переменные окружения → файл проекта. Ничего вне
- * репозитория расширение не читает: банк, адрес и ключ живут в `.pi/mnemo.json`
- * этого проекта, потому что банк у каждого свой — одна машина держит много
- * банков, и «один на всех» заставил бы агента писать в чужой контекст.
- *
- * Читается на каждый вызов, а не при загрузке расширения: сессия может
- * сменить рабочую директорию, а без настройки pi должен запускаться
- * нормально, а не падать на старте.
+ * Адрес, ключ и банк: по каждому полю приоритет окружение → файл проекта.
+ * Читается на каждый вызов, а не при загрузке расширения: сессия может сменить
+ * рабочую директорию, а pi должен запускаться и без настройки.
  */
 function settings(ctx: ExtensionContext): Required<Settings> {
 	const file = join(projectRoot(ctx.cwd), PROJECT_FILE);
@@ -149,30 +133,21 @@ const GET_CAP_CHARS = 24_000;
 
 /** Сниппет: чанк целиком в контекст не тащим. Возвращает текст и признак обрезки. */
 function clip(md: string): { text: string; truncated: boolean } {
-	// Тройные и более переносы в markdown — это пустые строки между блоками; в JSON
-	// каждый стоит два символа экранирования, а структуры не добавляет.
+	// Переносы в три символа и больше — пустые строки между блоками: в JSON они стоят
+	// двух символов экранирования и структуры не добавляют.
 	const clean = md.trim().replace(/\n{3,}/g, "\n\n");
 	if (clean.length <= SNIPPET_CHARS) return { text: clean, truncated: false };
 	const cut = clean.lastIndexOf(" ", SNIPPET_CHARS);
 	return { text: clean.slice(0, cut > 0 ? cut : SNIPPET_CHARS).trim(), truncated: true };
 }
 
-/**
- * Раздел чанка. `heading_path` пуст у чанка, который начинается с h1 (заголовок
- * документа и есть раздел), так что берём первый заголовок из самого текста.
- */
+/** `heading_path` пуст у чанка, который начинается с h1: заголовок документа и есть раздел. */
 function first_heading(md: string): string {
 	const line = md.split("\n").find((l) => l.startsWith("#"));
 	return line ? line.replace(/^#+\s*/, "").trim() : "";
 }
 
 
-/**
- * Выдача поиска — JSON по полям, а не markdown-простыня: у модели есть явные
- * поля (документ, чанк, раздел, фрагмент) и флаг обрезки, и она не принимает
- * обрыв за конец мысли. Аннотация «где читать целиком» живёт в description
- * инструмента, а не в каждом результате.
- */
 function fmtItems(
 	items: SearchItem[],
 	docCount: number,
@@ -183,13 +158,7 @@ function fmtItems(
 		return JSON.stringify({ found: 0, weak: false, doc_count: 0, matched_terms: matchedTerms, items: [] });
 	return JSON.stringify({
 		found: items.length,
-		// weak: точных совпадений нет — это ближайшие чанки, а не ответ на запрос.
 		weak,
-		// Query words the bank actually contains: strict-AND keeps only those, so
-		// ["как"] on "как варить рамен" means the answer is not there — while
-		// `weak` stays false, because the word did match.
-		// Три чанка одного файла — одно место, а не три источника; doc_count это
-		// и показывает, чтобы выдача не выглядела шире, чем она есть.
 		doc_count: docCount,
 		matched_terms: matchedTerms,
 		items: items.map((it, i) => {
@@ -199,17 +168,10 @@ function fmtItems(
 				doc: it.document_key,
 				chunk: it.chunk_no,
 				tokens: it.tokens,
-				// Близость к запросу и было ли лексическое совпадение: без них
-				// «ранг» — просто позиция в списке.
 				cos: it.dense_cos === null ? null : Math.round(it.dense_cos * 100) / 100,
 				lexical: it.fts_rank !== null,
-				// Откуда элемент в выдаче: совпадение по key/summary — не то же самое,
-				// что совпадение по тексту.
 				matched_by: it.matched_by,
-				// Когда факт записан: без этого «так и есть» не отличить от
-				// «так было полгода назад».
 				updated: it.updated_at,
-				// Документ может быть в переваривании, пока чанк виден.
 				status: it.status,
 				section: it.heading_path || first_heading(it.markdown),
 				snippet: snippet.text,
@@ -220,7 +182,7 @@ function fmtItems(
 }
 
 export default function mnemoExtension(pi: ExtensionAPI) {
-	// Банк инструмента перекрывает проектный; без него — ошибка с указанием файла.
+	// Банк инструмента перекрывает проектный.
 	const target = (ctx: ExtensionContext, given?: string) => {
 		const cred = settings(ctx);
 		return { cred, bank: given ?? cred.bank };
@@ -230,22 +192,17 @@ export default function mnemoExtension(pi: ExtensionAPI) {
 		name: "mnemo_search",
 		label: "mnemo: search",
 		description:
-			// Description платят токенами в каждом запросе, поэтому в нём только то, что меняет
-			// поведение: зачем этот инструмент, зачем в него писать, что означает поле выдачи и где
-			// брать остальной текст. Petля «записал → нашёл» держится здесь намеренно: без неё поиск
-			// выглядит справочником, которым можно пренебречь и ответить по памяти.
-			// Устройство (модель, RRF), перечень полей и «когда звонить» (это в promptGuidelines)
-			// сюда не входят; советы вида «повтори другими словами» тоже — на это есть
-			// `matched_terms`, а сам совет живёт в SKILL.md.
-			// Про `weak` и про вывод «мало совпало = ответа нет» слов не добавляем: первое поле
-			// говорит само, второе модель сравнивает со своим запросом, узнав, что это за список.
+			// В description только то, что меняет поведение: устройство (модель, RRF), перечень полей,
+			// «когда звонить» (это в promptGuidelines) и советы про повтор — не сюда. Петля
+			// «записал → нашёл» держится намеренно: без неё поиск — справочник, которым можно
+			// пренебречь и ответить по памяти.
 			"The project's knowledge base: what was decided and why, what was measured, how it is done " +
 			"here — not the code. What mnemo_put records is what you find here later. " +
 			"matched_terms lists the query words the bank contains. " +
 			"snippet is a passage; mnemo_outline and mnemo_get give the rest.",
 		promptSnippet: "Search the project knowledge base (Russian or English query)",
 		promptGuidelines: [
-			"Use mnemo_search before answering questions about project history, decisions, vendor behaviour or past fixes — the knowledge base holds what the repository does not.",
+			"Use mnemo_search before answering questions about project history, decisions, vendor behaviour or past fixes.",
 		],
 		annotations: { readOnlyHint: true, idempotentHint: true },
 		parameters: Type.Object({
@@ -255,13 +212,13 @@ export default function mnemoExtension(pi: ExtensionAPI) {
 			path_prefix: Type.Optional(
 				Type.String({
 					description:
-						"Only documents whose key starts with this, e.g. \"adpg18/\" — keeps other projects in the same bank out",
+						"Only documents whose key starts with this, e.g. \"adpg18/\"",
 				}),
 			),
 			since: Type.Optional(
 				Type.String({
 					description:
-						"Only documents changed at or after this date (RFC3339 or YYYY-MM-DD) — what appeared since last session",
+						"Only documents changed at or after this date (RFC3339 or YYYY-MM-DD)",
 				}),
 			),
 		}),
@@ -306,13 +263,11 @@ export default function mnemoExtension(pi: ExtensionAPI) {
 		name: "mnemo_outline",
 		label: "mnemo: outline",
 		description:
-			"List a document's sections with their chunk numbers, before pulling text. A search hit points " +
-			"at one chunk; this shows what else the document holds and where, so you can judge whether the " +
-			"section you need is here at all — and read one section instead of the whole 24k file. " +
-			"Call it after mnemo_search when the right document is found but the snippet is not the passage.",
+			"List a document's sections with chunk numbers, before pulling text. A search hit is one " +
+			"chunk: this says whether the section you need is in the document at all.",
 		promptSnippet: "Outline a document: sections with chunk numbers",
 		promptGuidelines: [
-			"Call mnemo_outline before mnemo_get on a long document: it costs a few lines and tells you which chunk holds the section you need.",
+			"Call mnemo_outline before mnemo_get on a long document: it says which chunk holds the section you need.",
 		],
 		annotations: { readOnlyHint: true, idempotentHint: true },
 		parameters: Type.Object({
@@ -354,15 +309,11 @@ export default function mnemoExtension(pi: ExtensionAPI) {
 		name: "mnemo_get",
 		label: "mnemo: document",
 		description:
-			"Fetch one document whole, by key. A search hit is a chunk, not the document: call this when " +
-			"that chunk is the right passage but you need what surrounds it — the full procedure, the whole " +
-			"table, the section it sits in. The key is document_key from mnemo_search. " +
-			"Returns the markdown of the latest uploaded revision; if a newer revision is still being indexed, " +
-			"the result says so. Documents longer than about 24k characters arrive in parts, and the tail " +
-			"of each part names the offset to continue from.",
+			"Fetch a document whole, by key — a search hit was a passage, not the file. " +
+			"Long documents arrive in parts; the tail names the offset to pass to from.",
 		promptSnippet: "Fetch a document found by search, whole",
 		promptGuidelines: [
-			"Use mnemo_get after mnemo_search when a chunk looks right but the answer needs the surrounding document.",
+			"Use mnemo_get when a passage looks right but the answer needs the whole document.",
 		],
 		annotations: { readOnlyHint: true, idempotentHint: true },
 		parameters: Type.Object({
@@ -381,7 +332,7 @@ export default function mnemoExtension(pi: ExtensionAPI) {
 				generation: number;
 				active_generation: number;
 			};
-			// Ревизия новее индексной — в поиске её ещё нет, и это стоит сказать.
+			// Индекс может отстать от последней ревизии: в поиске её ещё нет.
 			const stale =
 				doc.generation === doc.active_generation
 					? ""
@@ -408,15 +359,12 @@ export default function mnemoExtension(pi: ExtensionAPI) {
 		name: "mnemo_list",
 		label: "mnemo: list documents",
 		description:
-			"List the documents of a bank, newest change first. With since/before it answers \"what was " +
-			"uploaded or modified in this window\" — a handover, a status report, or a check whether someone " +
-			"already wrote this down. With status=failed it lists documents the worker could not process, " +
-			"error included. Every line is path, title, status and last change — enough to decide what to " +
-			"read in full without opening it. This is metadata, not content: for what the documents say, " +
-			"use mnemo_search.",
+			"List a bank's documents, newest change first: key, title, status, last change. " +
+			"since/before answer what changed in a window; status=failed lists what the worker could not " +
+			"process. Metadata, not content — for what they say use mnemo_search.",
 		promptSnippet: "List a bank's documents, including changes over a period",
 		promptGuidelines: [
-			"Use mnemo_list when the question is about coverage or recency — what exists, what changed recently, what failed to process — not about content.",
+			"Use mnemo_list when the question is about coverage or recency — what exists, what changed recently, what failed to process.",
 		],
 		annotations: { readOnlyHint: true, idempotentHint: true },
 		parameters: Type.Object({
@@ -453,7 +401,6 @@ export default function mnemoExtension(pi: ExtensionAPI) {
 					last_error: string | null;
 				}[];
 			};
-			// Одна строка на документ: путь нужен для следующего вызова, название — чтобы решить, какой читать.
 			const rows = res.documents.map(
 				(d) =>
 					`${d.key}${d.title ? ` — ${d.title}` : ""} [${d.status}, ${d.updated_at}]` +
@@ -470,21 +417,13 @@ export default function mnemoExtension(pi: ExtensionAPI) {
 		name: "mnemo_put",
 		label: "mnemo: put document",
 		description:
-			"Store durable knowledge in the bank: an approved plan, a decision and its reasoning, a finding, a " +
-			"runbook, a vendor quirk. " +
-			"Record an approved plan or a durable finding under .mnemo/<slug>.md before implementing it, once the " +
-			"user has agreed — the file survives the session, and the next session reads it instead of starting over. " +
-			"`summary` is required: a short retrieval digest the model will search by — the subject, the " +
-				"decisions, the identifiers. `text` is the body as-is, or `path` reads it from a file in the " +
-				"project; slashes in a key are fine, so .mnemo/pg-proba-pooler.md is a valid key. " +
-			"This is also the correction mechanism: when a retrieved document turns out to be wrong, put a " +
-			"document saying what it claimed and what is true — the newer revision supersedes it. " +
-			"Not for the conversation itself: processing is asynchronous, and the document becomes " +
-			"searchable once mnemo_list shows status=ready.",
+			"Store durable knowledge: an approved plan, a decision and why, a finding, a runbook. A newer " +
+			"revision supersedes a wrong one. Processing is asynchronous: the document becomes searchable " +
+			"once mnemo_list shows ready.",
 		promptSnippet: "Record a decision, finding or approved plan in the knowledge base",
 		promptGuidelines: [
-			"Record an approved plan or a durable finding under .mnemo/<slug>.md before implementing it, but only after " +
-			"the user has agreed; the mnemo skill says when to ask and what shape to fill in.",
+			"Record an approved plan or a durable finding under .mnemo/<slug>.md before implementing it, but only " +
+			"after the user has agreed.",
 		],
 		annotations: { destructiveHint: false, idempotentHint: true },
 		parameters: Type.Object({
@@ -504,7 +443,6 @@ export default function mnemoExtension(pi: ExtensionAPI) {
 		async execute(_id, params, signal, _onUpdate, ctx) {
 			const { cred, bank } = target(ctx, params.bank);
 			const root = projectRoot(ctx.cwd);
-			// Путь файла дешевле, чем перепечатать содержимое в аргумент: одно движение вместо двух.
 			const markdown = params.path
 				? readFileSync(join(root, params.path), "utf8")
 				: (params.text ?? params.markdown);
@@ -513,15 +451,14 @@ export default function mnemoExtension(pi: ExtensionAPI) {
 			if (!key || !markdown) {
 				throw new MnemoError("mnemo_put needs `path`, or `key` with `markdown`");
 			}
-			// summary обязательна: по ней документ находят, когда в тексте нет ни одного
-			// термина запроса. Это выжимка от агента, а не копия заголовка.
+			// Без summary документ не находят: в тексте может не быть ни одного термина запроса.
 			if (!summary) {
 				throw new MnemoError(
 					"mnemo_put needs `summary`: a short retrieval digest — what the document is about, the " +
 						"decisions, the identifiers someone will search by",
 				);
 			}
-			// Без h1 документ теряет контекст в выдаче: чанк прилетает без заголовка, и читатель не знает, о чём он.
+			// Без h1 чанк прилетает в выдачу без заголовка, и о чём он — непонятно.
 			if (!/^# \S/m.test(markdown)) {
 				throw new MnemoError(
 					`a document without an h1 is rejected: the first line must be \`# <what this is>\`. ` +
