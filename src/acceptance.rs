@@ -843,6 +843,34 @@ async fn empty_summary_is_rejected() {
     assert!(body.contains("summary_empty"), "{body}");
 }
 
+/// Клиент, который пишет голый markdown (контракт до key/summary/text), не получает 415:
+/// выжимки у такого документа просто не будет.
+#[tokio::test]
+async fn markdown_body_without_json_is_accepted() {
+    let url = db!();
+    let _guard = db_lock().await;
+
+    let app = boot(url).await;
+    assert_eq!(app.create_bank("md-body").await, StatusCode::CREATED);
+
+    let req = axum::http::Request::builder()
+        .method("PUT")
+        .uri("/v1/banks/md-body/documents/a.md")
+        .header(axum::http::header::CONTENT_TYPE, "text/markdown")
+        .header(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {}", app.admin_key),
+        )
+        .body(axum::body::Body::from("# A\n\nТекст документа.\n"))
+        .unwrap();
+
+    assert_eq!(
+        app.send(req).await.status(),
+        StatusCode::ACCEPTED,
+        "тело-маркдаун без JSON должно приниматься"
+    );
+}
+
 /// Выжимка ограничена: длинная перетянула бы ранг документной ветки на себя.
 /// Лимит в байтах UTF-8, поэтому проверяется и кириллицей — она стоит по 2 байта.
 #[tokio::test]
