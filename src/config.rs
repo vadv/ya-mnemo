@@ -16,6 +16,7 @@ pub struct Config {
     pub max_pending_documents: Option<usize>,
     pub min_tokens: Option<usize>,
     pub max_tokens: Option<usize>,
+    pub weak_cos: Option<f64>,
 }
 
 impl Config {
@@ -40,7 +41,11 @@ impl Config {
     pub fn max_tokens(&self) -> usize {
         self.max_tokens.unwrap_or(800)
     }
-
+    /// Порог «точных совпадений нет»: FTS пуст и лучший cosine ниже этого.
+    /// shortcut: дефолт до калибровки на пробах, upgrade — заменить на измеренный.
+    pub fn weak_cos(&self) -> f64 {
+        self.weak_cos.unwrap_or(0.5)
+    }
     pub fn embed_batch_size(&self) -> usize {
         self.embed_batch_size.unwrap_or(8)
     }
@@ -159,6 +164,7 @@ cpu_threads = 8
             max_pending_documents: None,
             min_tokens: None,
             max_tokens: None,
+            weak_cos: None,
         };
         assert_eq!(cfg.http_addr(), "127.0.0.1:8090");
         assert_eq!(cfg.db_max_connections(), 10);
@@ -167,5 +173,6 @@ cpu_threads = 8
         assert_eq!(cfg.max_pending_documents(), 1000);
         assert_eq!(cfg.min_tokens(), 200);
         assert_eq!(cfg.max_tokens(), 800);
+        assert_eq!(cfg.weak_cos(), 0.5);
     }
 }

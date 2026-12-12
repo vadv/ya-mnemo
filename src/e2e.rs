@@ -71,6 +71,38 @@ async fn upload_becomes_searchable_without_a_model() {
         "загруженный документ не в выдаче: {keys:?}"
     );
 
+    // Сигналы выдачи: лексика нашла запрос — выдача точная, у чанка есть
+    // cosine и ранг в FTS-ветви.
+    let (status, body) = app
+        // Точные слова чанка: в тексте «архивации», а не «архивация» — морфологии
+        // у FTS нет, и «архивация wal» не находит ничего лексически.
+        .post_json("/v1/banks/e2e/search", r#"{"query":"архивируется wal"}"#)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(v["weak"], false, "{body}");
+    let first = &v["items"][0];
+    assert!(
+        first["dense_cos"].as_f64().is_some(),
+        "нет dense_cos: {body}"
+    );
+    assert!(first["fts_rank"].as_i64().is_some(), "нет fts_rank: {body}");
+
+    // Чужой запрос: лексика молчит, близости нет — выдача помечена weak, но
+    // ближайшие чанки всё равно отдаются.
+    let (_, body) = app
+        .post_json(
+            "/v1/banks/e2e/search",
+            r#"{"query":"квантовая телепортация"}"#,
+        )
+        .await;
+    let v: serde_json::Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(v["weak"], true, "{body}");
+    assert!(
+        v["items"].as_array().is_some_and(|a| !a.is_empty()),
+        "weak-выдача не должна быть пустой: {body}"
+    );
+
     // Повторная загрузка того же текста — no-op по hash (§9 шаг 4): очередь не
     // засоряется, ответ 200 с unchanged=true.
     assert_eq!(app.upload("e2e", "backup/wal.md", md).await, StatusCode::OK);

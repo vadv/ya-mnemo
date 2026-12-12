@@ -201,16 +201,29 @@ impl TestApp {
     }
 
     /// Загрузка документа: 202 при постановке в очередь.
+    ///
+    /// Выжимка выводится из заголовка: тестам достаточно, чтобы документ прошёл
+    /// валидацию. Для проб на поиск по `key`/`summary` есть `upload_with`.
     pub async fn upload(&self, bank: &str, key: &str, md: &str) -> axum::http::StatusCode {
+        self.upload_with(bank, key, &summary_from(md), md).await
+    }
+
+    /// Загрузка с явной выжимкой.
+    pub async fn upload_with(
+        &self,
+        bank: &str,
+        key: &str,
+        summary: &str,
+        md: &str,
+    ) -> axum::http::StatusCode {
         let req = self.req(
             "PUT",
             &format!("/v1/banks/{bank}/documents/{key}"),
-            Some(md.to_string()),
+            Some(serde_json::json!({ "summary": summary, "text": md }).to_string()),
             true,
         );
         self.send(req).await.status()
     }
-
     pub async fn post_json(&self, uri: &str, body: &str) -> (axum::http::StatusCode, String) {
         let req = self.req("POST", uri, Some(body.to_string()), true);
         self.parsed(self.send(req).await).await
@@ -288,6 +301,16 @@ impl TestApp {
     }
 }
 
+/// Выжимка из первой строки: заглушка для тестов, которым `summary` нужна, чтобы
+/// документ просто прошёл валидацию.
+fn summary_from(md: &str) -> String {
+    md.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(|l| l.trim_start_matches('#').trim().to_string())
+        .filter(|l| !l.is_empty())
+        .unwrap_or_else(|| "документ".to_string())
+}
 /// Подъём сервиса без модели: пул, миграции, executor с данным двойником,
 /// воркер и админский ключ. HTTP-слушателя нет — тесты дёргают роутер.
 ///
@@ -318,6 +341,7 @@ pub async fn boot_with(
         ready: std::sync::atomic::AtomicBool::new(true),
         min_tokens: 1,
         max_tokens: 800,
+        weak_cos: 0.5,
         max_pending_documents: max_pending as i64,
         embed_batch_size: 8,
         cpu_threads: 2,

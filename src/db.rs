@@ -18,6 +18,10 @@ pub struct NewDocument<'a> {
     pub title: &'a str,
     pub bytes: usize,
     pub content_hash: &'a str,
+    /// Поисковая выжимка от агента: индексируется вместе с `key`.
+    pub summary: &'a str,
+    /// `теги из key + "\n" + summary` — текст, по которому документ ищется.
+    pub retrieval: &'a str,
 }
 
 pub struct ChunkRow<'a> {
@@ -57,13 +61,18 @@ pub async fn begin_document(client: &mut Client, doc: &NewDocument<'_>) -> anyho
         client
             .query_one(
                 "insert into documents
-                   (bank_id, key, markdown, title, bytes, content_hash, status, next_attempt_at)
-                 values ($1, $2, $3, $4, $5, $6, 'pending', now())
+                   (bank_id, key, markdown, title, bytes, content_hash, summary, retrieval, status, next_attempt_at)
+                 values ($1, $2, $3, $4, $5, $6, $7, $8, 'pending', now())
                  on conflict (bank_id, key) do update set
                    markdown      = excluded.markdown,
                    title         = excluded.title,
                    bytes         = excluded.bytes,
                    content_hash  = excluded.content_hash,
+                   summary       = excluded.summary,
+                   retrieval     = excluded.retrieval,
+                   -- doc-embedding прошлой ревизии не ранжирует новую выдачу:
+                   -- пока воркер не посчитал новый, документ ищется только по FTS.
+                   doc_embedding = null,
                    generation    = documents.generation + 1,
                    status        = 'pending',
                    attempts      = 0,
@@ -80,6 +89,8 @@ pub async fn begin_document(client: &mut Client, doc: &NewDocument<'_>) -> anyho
                     &doc.title,
                     &(doc.bytes as i32),
                     &doc.content_hash,
+                    &doc.summary,
+                    &doc.retrieval,
                 ],
             )
             .await
@@ -102,22 +113,26 @@ pub async fn begin_document(client: &mut Client, doc: &NewDocument<'_>) -> anyho
     }
 }
 
-/// Текущее состояние документа: нужен, чтобы не пересчитывать эмбеддинги
-/// для контента, который уже лежит в базе в готовой ревизии (§9 шаг 4).
-pub async fn ready_hash(
+/// Готовая ревизия документа: `content_hash` и `summary`. Нужны, чтобы не
+/// пересчитывать эмбеддинги для контента, который уже лежит в базе (§9 шаг 4).
+///
+/// `summary` в паре не для красоты: правка только выжимки при том же тексте —
+/// это тоже причина переиндексировать документ, и no-op по одному hash её бы
+/// проглотил.
+pub async fn ready_state(
     client: &mut Client,
     bank: &str,
     key: &str,
-) -> anyhow::Result<Option<String>> {
+) -> anyhow::Result<Option<(String, String)>> {
     let row = client
         .query_opt(
-            "select d.content_hash from documents d join banks b on b.id = d.bank_id
+            "select d.content_hash, d.summary from documents d join banks b on b.id = d.bank_id
              where b.key = $1 and d.key = $2 and d.status = 'ready'
                and d.active_generation is not null",
             &[&bank, &key],
         )
         .await?;
-    Ok(row.map(|r| r.get(0)))
+    Ok(row.map(|r| (r.get(0), r.get(1))))
 }
 
 /// Документ целиком исчезает из поиска и из stats (§9 Delete).

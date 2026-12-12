@@ -1,0 +1,14 @@
+# Пробы качества поиска: запрос<TAB>ожидаемые ключи документов через запятую.
+#
+# Разметка ручная: ожидаемые документы выбирает человек, а не текущий вывод
+# модели — иначе замер закрепляет то, что модель уже выдаёт.
+#
+# Запуск (живой сервис, его текущий код):
+#   MNEMO_EVAL_URL=http://host:8090 MNEMO_EVAL_KEY=… MNEMO_EVAL_BANK=arenadata \
+#     cargo test -- --ignored eval --nocapture
+
+# Из §«Search quality» docs/architecture.md: опечатка в запросе, FTS пуст,
+# нужный чанк на dense rank 81 при candidates=50.
+adpgc бакапа	stand/handoff-2026-10-22.md
+# Тот же документ без опечатки: три чанка одного overview поднимались выше.
+adpgc backup	stand/handoff-2026-10-22.md

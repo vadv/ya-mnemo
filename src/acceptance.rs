@@ -622,6 +622,261 @@ async fn token_budget_truncates_and_says_so() {
     );
 }
 
+// ── Метаданные документа: key, summary, дедуп ────────────────────────────
+
+/// Один `key` — один элемент выдачи. Чанки документа схлопываются: дубли
+/// тратят контекст модели, не добавляя источников.
+#[tokio::test]
+async fn one_element_per_document() {
+    let url = db!();
+    let _guard = db_lock().await;
+
+    let app = boot(url).await;
+    let state = app.state.clone();
+    assert_eq!(app.create_bank("dedup").await, StatusCode::CREATED);
+
+    // Текст заведомо длиннее max_tokens: нарезка даёт несколько чанков, и все
+    // они совпадают с запросом — то есть в чанковую ветку их приходит несколько.
+    let long = (1..=900)
+        .map(|i| format!("пробная фразировка номер {i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert_eq!(
+        app.upload_with(
+            "dedup",
+            "a.md",
+            "Длинный документ",
+            &format!("# A\n\n{long}\n")
+        )
+        .await,
+        StatusCode::ACCEPTED
+    );
+    wait_ready(&state, "dedup", "a.md", Duration::from_secs(20))
+        .await
+        .expect("документ готов");
+
+    let chunks: i64 = sql_i64(
+        &state,
+        "select count(*) from chunks c join documents d on d.id = c.document_id \
+         join banks b on b.id = d.bank_id where b.key = 'dedup' and c.generation = d.active_generation",
+    )
+    .await;
+    assert!(
+        chunks > 1,
+        "документ должен распасться на чанки, а вышло {chunks}"
+    );
+
+    let (status, body) = app
+        .post_json(
+            "/v1/banks/dedup/search",
+            r#"{"query":"пробная фразировка","limit":10}"#,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let v: serde_json::Value = serde_json::from_str(&body).expect("json");
+    let items = v["items"].as_array().expect("items");
+    assert_eq!(
+        items.len(),
+        1,
+        "в выдаче должно быть один элемент на документ: {body}"
+    );
+    assert_eq!(v["doc_count"], 1, "{body}");
+    assert_eq!(items[0]["document_key"], "a.md", "{body}");
+}
+
+/// Документ находится по выжимке: термин есть только в `summary`, в тексте его нет.
+#[tokio::test]
+async fn document_is_found_by_summary() {
+    let url = db!();
+    let _guard = db_lock().await;
+
+    let app = boot(url).await;
+    let state = app.state.clone();
+    assert_eq!(app.create_bank("meta").await, StatusCode::CREATED);
+
+    assert_eq!(
+        app.upload_with(
+            "meta",
+            "restore.md",
+            "Восстановление кластера из резервной копии ADPG Control",
+            "# Restore\n\nКластер поднимали из бэкапа, конфигурация не менялась.\n",
+        )
+        .await,
+        StatusCode::ACCEPTED
+    );
+    wait_ready(&state, "meta", "restore.md", Duration::from_secs(20))
+        .await
+        .expect("документ готов");
+
+    let (status, body) = app
+        .post_json(
+            "/v1/banks/meta/search",
+            r#"{"query":"резервная копия","limit":5}"#,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body.contains("restore.md"),
+        "документ не найден по выжимке: {body}"
+    );
+    let v: serde_json::Value = serde_json::from_str(&body).expect("json");
+    let by = v["items"][0]["matched_by"].as_str().expect("matched_by");
+    assert!(
+        matches!(by, "chunk" | "key_summary" | "both"),
+        "неизвестное происхождение {by}: {body}"
+    );
+
+    // `matched_terms`: какие лексемы запроса есть в банке. На части запроса, которой
+    // в банке нет, выдача всё равно непустая (dense всегда притянет ближайшее), а
+    // списка не будет — по нему агент и понимает, что ответа нет, тогда как `weak`
+    // молчит: лексика формально совпала.
+    let (status2, body2) = app
+        .post_json(
+            "/v1/banks/meta/search",
+            r#"{"query":"кластер zzzqqx","limit":3}"#,
+        )
+        .await;
+    assert_eq!(status2, StatusCode::OK, "{body2}");
+    let v2: serde_json::Value = serde_json::from_str(&body2).expect("json");
+    let terms: Vec<&str> = v2["matched_terms"]
+        .as_array()
+        .unwrap_or_else(|| panic!("нет matched_terms: {body2}"))
+        .iter()
+        .filter_map(|t| t.as_str())
+        .collect();
+    assert!(
+        terms.contains(&"кластер"),
+        "сработавшая лексема потерялась: {body2}"
+    );
+    assert!(
+        !terms.contains(&"zzzqqx"),
+        "термина нет в банке, но он в списке: {body2}"
+    );
+    // В этом банке метаданные проиндексированы, и проверка ниже это подтверждает.
+    // `matched_by` здесь не показатель: чистый `key_summary` возникает, когда чанки
+    // документа не попали в top-200 чанковой dense-ветки — на банке из 367 чанков это
+    // встречается, на маленьком нет. Значит происхождение проверяется по `doc_tsv`, а не
+    // по полю выдачи.
+    let indexed: i64 = sql_i64(
+        &state,
+        "select count(*) from documents d join banks b on b.id = d.bank_id \
+         where b.key = 'meta' and d.doc_tsv @@ to_tsquery('simple', 'резервной') \
+           and d.doc_embedding is not null",
+    )
+    .await;
+    assert_eq!(
+        indexed, 1,
+        "doc_tsv или doc_embedding не заполнены: выжимка не индексируется"
+    );
+}
+
+/// Правка только выжимки — тоже причина переиндексировать: тот же текст, новая
+/// ревизия. Тот же текст и та же выжимка — no-op.
+#[tokio::test]
+async fn summary_change_reindexes_and_same_is_noop() {
+    let url = db!();
+    let _guard = db_lock().await;
+
+    let app = boot(url).await;
+    let state = app.state.clone();
+    assert_eq!(app.create_bank("reidx").await, StatusCode::CREATED);
+
+    let md = "# Документ\n\nТекст, который не меняется между ревизиями.\n";
+    assert_eq!(
+        app.upload_with("reidx", "doc.md", "Первая выжимка", md)
+            .await,
+        StatusCode::ACCEPTED
+    );
+    wait_ready(&state, "reidx", "doc.md", Duration::from_secs(20))
+        .await
+        .expect("первая ревизия готова");
+
+    assert_eq!(
+        app.upload_with("reidx", "doc.md", "Первая выжимка", md)
+            .await,
+        StatusCode::OK,
+        "та же выжимка и тот же текст — no-op"
+    );
+
+    let (_, before) = app.get_json("/v1/banks/reidx/documents/doc.md").await;
+    let before_doc: serde_json::Value = serde_json::from_str(&before).expect("json");
+    let gen_before = before_doc["generation"].as_i64().expect("generation");
+
+    assert_eq!(
+        app.upload_with("reidx", "doc.md", "Вторая выжимка", md)
+            .await,
+        StatusCode::ACCEPTED,
+        "правка только summary должна поднимать ревизию"
+    );
+    wait_ready(&state, "reidx", "doc.md", Duration::from_secs(20))
+        .await
+        .expect("вторая ревизия готова");
+
+    let (_, after) = app.get_json("/v1/banks/reidx/documents/doc.md").await;
+    let doc: serde_json::Value = serde_json::from_str(&after).expect("json");
+    assert!(
+        doc["generation"].as_i64().expect("generation") > gen_before,
+        "ревизия не выросла: {after}"
+    );
+    assert_eq!(
+        doc["summary"], "Вторая выжимка",
+        "summary не доехала: {after}"
+    );
+}
+
+/// Пустая выжимка не индексируется: по документу нельзя найти нечего.
+#[tokio::test]
+async fn empty_summary_is_rejected() {
+    let url = db!();
+    let _guard = db_lock().await;
+
+    let app = boot(url).await;
+    assert_eq!(app.create_bank("nosum").await, StatusCode::CREATED);
+
+    let (status, body) = app
+        .post_json(
+            "/v1/banks/nosum/documents",
+            r##"{"key":"a.md","summary":"   ","text":"# A\n\nТекст.\n"}"##,
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(body.contains("summary_empty"), "{body}");
+}
+
+/// Выжимка ограничена: длинная перетянула бы ранг документной ветки на себя.
+/// Лимит в байтах UTF-8, поэтому проверяется и кириллицей — она стоит по 2 байта.
+#[tokio::test]
+async fn oversized_summary_is_rejected() {
+    let url = db!();
+    let _guard = db_lock().await;
+
+    let app = boot(url).await;
+    assert_eq!(app.create_bank("longsum").await, StatusCode::CREATED);
+
+    let at_limit = "ы".repeat(1024); // ровно 2048 байт
+    let (status, body) = app
+        .post_json(
+            "/v1/banks/longsum/documents",
+            &format!(r##"{{"key":"a.md","summary":"{at_limit}","text":"# A\n\nТекст.\n"}}"##),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::ACCEPTED,
+        "на границе лимита отказывать не должен: {body}"
+    );
+
+    let over = "ы".repeat(1025); // 2050 байт
+    let (status, body) = app
+        .post_json(
+            "/v1/banks/longsum/documents",
+            &format!(r##"{{"key":"b.md","summary":"{over}","text":"# B\n\nТекст.\n"}}"##),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(body.contains("summary_too_long"), "{body}");
+}
+
 // ── Приём и отказы ──────────────────────────────────────────────────────────
 
 /// Тело больше лимита — 413, причём до чтения тела.
@@ -634,7 +889,9 @@ async fn oversized_body_is_rejected_with_413() {
     let req = axum::http::Request::builder()
         .method("PUT")
         .uri("/v1/banks/big/documents/big.md")
-        .header("content-type", "text/markdown")
+        // JSON, иначе экстрактор отклонит тело по content-type раньше, чем сработает
+        // лимит, и тест мерил бы 415 вместо 413.
+        .header("content-type", "application/json")
         // Ключ есть: без него придёт 401 и до лимита тело не дочитаем.
         .header(
             axum::http::header::AUTHORIZATION,
@@ -671,12 +928,16 @@ async fn ingest_admission_control_returns_retryable_503() {
     let req = axum::http::Request::builder()
         .method("PUT")
         .uri("/v1/banks/adm/documents/second.md")
-        .header("content-type", "text/markdown")
+        .header("content-type", "application/json")
         .header(
             axum::http::header::AUTHORIZATION,
             format!("Bearer {}", app.admin_key),
         )
-        .body(axum::body::Body::from("# Второй\n\nВторой документ.\n"))
+        // Тело — валидный JSON: до admission control доходит только то, что
+        // разобрал экстрактор, иначе тест мерил бы 400 вместо 503.
+        .body(axum::body::Body::from(
+            r##"{"summary":"Второй документ","text":"# Второй\n\nВторой документ.\n"}"##,
+        ))
         .unwrap();
     let resp = app.send(req).await;
     let status = resp.status();

@@ -43,6 +43,42 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "0004_search_fn_filters.sql",
         include_str!("../sql/migrations/0004_search_fn_filters.sql"),
     ),
+    (
+        "0005_search_signals.sql",
+        include_str!("../sql/migrations/0005_search_signals.sql"),
+    ),
+    (
+        "0006_search_relaxed.sql",
+        include_str!("../sql/migrations/0006_search_relaxed.sql"),
+    ),
+    (
+        "0007_search_weights.sql",
+        include_str!("../sql/migrations/0007_search_weights.sql"),
+    ),
+    (
+        "0008_search_strict.sql",
+        include_str!("../sql/migrations/0008_search_strict.sql"),
+    ),
+    (
+        "0009_search_present_tokens.sql",
+        include_str!("../sql/migrations/0009_search_present_tokens.sql"),
+    ),
+    (
+        "0010_doc_search_meta.sql",
+        include_str!("../sql/migrations/0010_doc_search_meta.sql"),
+    ),
+    (
+        "0011_doc_branch.sql",
+        include_str!("../sql/migrations/0011_doc_branch.sql"),
+    ),
+    (
+        "0012_matched_terms.sql",
+        include_str!("../sql/migrations/0012_matched_terms.sql"),
+    ),
+    (
+        "0013_doc_dense_floor.sql",
+        include_str!("../sql/migrations/0013_doc_dense_floor.sql"),
+    ),
 ];
 
 /// Разбирает встроенные миграции и проверяет, что версии не дублируются.

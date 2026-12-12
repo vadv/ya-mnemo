@@ -130,14 +130,13 @@ curl -s  localhost:8090/v1/status | jq    # модель, пул соедине�
 | `admin` | создавать и удалять банки, выдавать и отзывать ключи, видеть все банки |
 | `bank` | только свой банк: документы, поиск, статистика |
 
-Первый админский ключ выдаётся командой на машине с доступом к базе: у сервиса
-нет ни ключа по умолчанию, ни bootstrap-переменной в окружении. CLI-команды
-Первый админский ключ выдаётся командой на машине с доступом к базе — это
-единственный случай, когда CLI идёт в PostgreSQL напрямую:
+У сервиса нет ни ключа по умолчанию, ни bootstrap-переменной в окружении: первый
+админский ключ выдаётся командой на машине с доступом к базе — единственный
+случай, когда CLI идёт в PostgreSQL напрямую:
 ```sh
-mnemo admin create-key --db postgres://mnemo:…@host:5432/mnemo --scope admin --label 'первый админ'
+mnemo key create --db postgres://mnemo:…@host:5432/mnemo --scope admin --label 'первый админ'
 # mnemo_8f14c2e0a7b9d3...   полный ключ: показан один раз, в базе только sha256
-# key_id 3f1c...  scope admin  bank -  label первый админ
+# key_id 3f1c...  scope admin  банк -  label первый админ
 ```
 
 Секретов в конфиге нет вовсе. В PostgreSQL лежат sha256 ключа и первые 13
@@ -153,20 +152,20 @@ ADMIN="Authorization: Bearer mnemo_8f14c2e0a7b9d3..."
 curl -s -X POST localhost:8090/v1/banks -H "$ADMIN" -H 'content-type: application/json' \
   -d '{"key":"demo"}'                                # {"key":"demo"}
 
-# то же из CLI: create-bank / list-banks / delete-bank (удаление каскадное)
-mnemo admin create-bank demo
+# то же из CLI: bank create / bank list / bank delete (удаление каскадное)
+mnemo bank create demo
 
 # ключ для этого банка
 curl -s -X POST localhost:8090/v1/admin/keys -H "$ADMIN" -H 'content-type: application/json' \
   -d '{"scope":"bank","bank":"demo","label":"агент поддержки"}'
 
 # то же из CLI
-mnemo admin create-key --scope bank --bank demo --label 'агент поддержки'
-mnemo admin list-keys
-mnemo admin revoke-key 33cb848c-9e4b-4dd2-bb21-7de7bd9496fc
+mnemo key create --bank demo --label 'агент поддержки'
+mnemo key list
+mnemo key revoke 33cb848c-9e4b-4dd2-bb21-7de7bd9496fc
 ```
 
-Ключ работает, пока не отозван: `revoke-key` ставит `revoked_at`, и следующий
+Ключ работает, пока не отозван: `key revoke` ставит `revoked_at`, и следующий
 же запрос с ним получает `401`.
 
 Изоляция видна в двух ответах:
@@ -202,12 +201,12 @@ bank     = "demo"        # по умолчанию; любой команде е
 
 ```sh
 mnemo search "как настроить репликацию"   # банк и адрес подхватились из файла
-mnemo admin list-keys
+mnemo key list
 mnemo ingest --corpus ~/wiki
 ```
 
 Ключ в файле, а не в аргументах: аргумент попадает в историю shell и в `ps aux`.
-Пароль базы в этом файле не появляется вовсе — `admin`, `search` и `ingest` ходят
+Пароль базы в этом файле не появляется вовсе — `bank`, `key`, `search` и `ingest` ходят
 в API, а `--db` нужен только первому ключу. Диагностика (`check`, `bench`)
 работает с моделью локально и базу не трогает.
 
@@ -218,14 +217,16 @@ mnemo ingest --corpus ~/wiki
 
 | Группа | Команды | Зачем |
 |---|---|---|
-| Повседневные | `serve` | запустить HTTP-сервис (API + очередь + поиск) |
-| | `ingest` | загрузить корпус Markdown в базу знаний |
-| | `search` | найти по смыслу, в том числе между языками |
-| | `admin` | банки и ключи: создать/посмотреть/удалить |
-| Диагностика | `check` | модель здорова: инварианты и cross-lingual |
-| | `bench` | как быстро: латентность кодирования на CPU |
+| Повседневные | `serve` | HTTP-сервис: API, очередь, поиск |
+| | `ingest` | загрузить корпус Markdown |
+| | `search` | поиск по смыслу |
+| | `install-ext` | pi-расширение в репозитории: файлы, ключ, конфиг |
+| Управление | `bank` | банки: `list`, `create`, `delete` |
+| | `key` | API-ключи: `list`, `create`, `revoke` |
+| Диагностика | `check` | инварианты модели |
+| | `bench` | латентность кодирования на CPU |
 
-`--json` (`search`, `admin list-keys`, `admin list-banks`, `check`, `bench`, `ingest`) — машинный
+`--json` (`search`, `bank list`, `key list`, `check`, `bench`, `ingest`) — машинный
 вывод: данные в stdout, прогресс и подсказки в stderr. Цвет включается только в TTY:
 `NO_COLOR` или `--no-color` выключают, `--color` форсирует. Коды возврата: 0 — успех,
 1 — ошибка, 2 — неверное использование (неизвестный флаг или команда), 3 — провал
@@ -249,8 +250,13 @@ date. The approval route goes through the line manager, not through HR.
 Срок в календарных днях задаёт параметром HR_LEAVE_LEAD_TIME_DAYS.
 MD
 
+# summary обязательна: короткая выжимка, по которой документ ищут, когда в
+# тексте нет ни одного термина запроса.
+jq -n --arg s 'Отпуск по HR: сроки, согласование, параметр HR_LEAVE_LEAD_TIME_DAYS' \
+      --rawfile t hr-leave.md '{summary: $s, text: $t}' > hr-leave.json
+
 curl -s -X PUT localhost:8090/v1/banks/demo/documents/hr%2Fleave.md \
-  -H "$H" -H 'content-type: text/markdown' --data-binary @hr-leave.md
+  -H "$H" -H 'content-type: application/json' --data-binary @hr-leave.json
 ```
 
 Ответ `202` — документ в очереди, индексация асинхронная. Пока он не готов,
@@ -266,14 +272,29 @@ curl -s -X POST localhost:8090/v1/banks/demo/search -H "$H" \
 
 ```json
 {"bank":"demo","query":"за сколько дней надо подавать заявку на отпуск",
- "returned_tokens":99,"truncated":false,
+ "returned_tokens":99,"truncated":false,"weak":false,"doc_count":1,
+ "matched_terms":["дней","за","заявку","отпуск","подать","сколько"],
  "items":[{"chunk_id":1,"document_key":"hr/leave.md","generation":1,
            "chunk_no":1,"heading_path":"",
-           "markdown":"# Отпуск и командировки\n\nЗаявка на отпуск...","tokens":99}]}
+           "markdown":"# Отпуск и командировки\n\nЗаявка на отпуск...","tokens":99,
+           "score":1.967,"dense_cos":0.71,"dense_rank":1,"fts_rank":1,
+           "matched_by":"both"}]}
 ```
 
 `returned_tokens` — сколько токенов результата ушло в контекст, `truncated` —
-обрезали ли по бюджету. `heading_path` — breadcrumb заголовков: пустой у
+обрезали ли по бюджету. `weak` — точных совпадений нет: лексика молчит и лучший
+`dense_cos` ниже порога `weak_cos`, то есть это просто ближайшие чанки.
+`matched_terms` — какие лексемы запроса вообще есть в банке: strict-AND оставляет
+только их, поэтому `["заявку"]` на запросе про отпуск говорит, что ответа в банке
+нет, — а `weak` при этом остаётся `false`, потому что слово формально совпало.
+
+В выдаче один элемент на документ: дубли одного файла тратят контекст, не
+добавляя источников. `score` документа — сумма двух слагаемых RRF, по одному на
+ветку: `chunk_rank` (позиция лучшего чанка) и `metadata_rank` (ранг документа
+по `key` + `summary`). `matched_by` показывает происхождение, а не приоритет:
+`chunk` — совпал текст, `key_summary` — только `key` или выжимка, `both` — и то
+и другое. У каждого элемента остаются `dense_cos` и ранги по чанковым ветвям.
+`heading_path` — breadcrumb заголовков: пустой у
 чанка, который начинается с `h1`, потому что этот заголовок уже в теле чанка
 и дублировать его в breadcrumb значит раздувать term frequency в FTS.
 
@@ -332,11 +353,11 @@ mnemo ingest --corpus /srv/corpus
 ```
 
 Банк по умолчанию — из конфига (`bank`) или первый компонент пути
-(`corpus/<банк>/…`); файлы в корне корпуса попадают в банк `_root`. Опции: `--bank X` (принудительный банк),
+(`corpus/<банк>/…`); файл в корне корпуса без банка — ошибка. Опции: `--bank X` (банк для всех файлов),
 `--limit N` (сколько файлов). Границы чанков задаёт конфиг сервиса (`min_tokens`,
 `max_tokens`).
 Прогресс `[i/N]` идёт в stderr, `--json` — итоговая сводка объектом.
-Банки создаются заранее админским ключом: `mnemo admin create-bank <key>`.
+Банки создаются заранее админским ключом: `mnemo bank create <имя>`.
 
 ## Эндпоинты
 
@@ -349,7 +370,7 @@ mnemo ingest --corpus /srv/corpus
 | `GET /v1/banks/{bank}/stats` | документы по статусам, токены, `oldest_pending_at` |
 | `GET /v1/banks/{bank}/documents` | список документов, последние изменения сверху, `?since=&before=&status=&limit=` |
 | `GET/PUT/DELETE /v1/banks/{bank}/documents/{key}` | статус и текст / загрузить / удалить |
-| `POST /v1/banks/{bank}/search` | гибридный поиск; `path_prefix`, `since`, `limit`, `max_tokens`. В каждом попадании — документ, чанк, раздел, `status` и `updated_at`, в корне — `doc_count` |
+| `POST /v1/banks/{bank}/search` | гибридный поиск; `path_prefix`, `since`, `limit`, `max_tokens`. В каждом попадании — документ, чанк, раздел, `status`, `updated_at`, `score`, `dense_cos` и ранги по ветвям; в корне — `doc_count` и `weak` |
 | `GET /v1/banks/{bank}/outline/{key}` | заголовки документа с номерами чанков: чтобы открыть раздел, а не весь файл |
 | `GET/POST /v1/admin/keys`, `DELETE /v1/admin/keys/{id}` | выдача и отзыв ключей |
 
@@ -390,14 +411,18 @@ mnemo ingest --corpus /srv/corpus
 Ставится одной командой **внутрь чужого репозитория**:
 
 ```sh
-mnemo install-ext chatops                        # из корня проекта
-mnemo install-ext ~/Projects/chat -b chatops     # или аргументами из любого каталога
+mnemo install-ext --bank chatops                 # из корня проекта
+mnemo install-ext ~/Projects/chat --bank chatops # или из любого каталога
 ```
 
-Нужен админский ключ в конфиге CLI (`~/.config/mnemo/config.toml`, env, `--url/--key`).
+Если `.pi/mnemo.json` уже есть, обновляются только файлы: банк и ключ берутся
+из него, конфиг CLI не участвует. Ключ перевыпускается и банк меняется только
+с явным `--bank` — тогда нужен ключ банка или админ-ключ в конфиге CLI
+(`~/.config/mnemo/config.toml`, env, `--url/--key`); админ-ключ сам создаст банк
+и выдаст ключ, но в репозиторий не пишется.
 
-Файлы расширения зашиты в бинарник; команда создаёт банк (если нет), выдаёт
-банковский ключ и пишет `.pi/mnemo.json` (600, добавляется в `.gitignore`).
+Файлы расширения зашиты в бинарник; конфиг пишется с правами 600 и добавляется
+в `.gitignore`.
 Ничего в `~/.pi` и `~/.agents` не трогается. **Повторный запуск — это обновление**:
 файлы расширения и навыка перезаписываются, валидный `.pi/mnemo.json` с тем же
 банком сохраняется (новый ключ не выдаётся), банк с тем же именем не создаётся

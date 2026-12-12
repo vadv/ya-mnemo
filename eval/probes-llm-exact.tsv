@@ -1,0 +1,8 @@
+# Точные запросы банка llm: идентификаторы, строки ошибок, имена конфигов.
+# Здесь lexical-ветка должна работать, dense может промахнуться.
+resolveJsRuntimeForBridge bun sqlite	wiki/context-mode-bun-sqlite.md
+resolveJsRuntimeForBridge zzzqqx	wiki/context-mode-bun-sqlite.md
+Ovis herdr-web-ui	wiki/ovis-fedora.md
+Ovis herdr-web-ui падали	wiki/ovis-fedora.md
+Qwen3.8-27B MTPLX M5 Max tok/s	wiki/research/qwen38-27b-mac.md
+zram zram-size	wiki/fedora-swap.md
