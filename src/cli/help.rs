@@ -33,6 +33,21 @@ pub fn help(cmd: &str) {
                 dim("пример: mnemo ingest --corpus ./docs --bank docs")
             );
         }
+        "ui" => {
+            println!(
+                "{}",
+                render::rule("mnemo ui — библиотека в браузере", color)
+            );
+            println!("Документы, индексация и поиск в одном банке. Только чтение.\n");
+            println!(
+                "использование: mnemo ui [--port N] [--no-open] [--bank B] [--url URL --key K]"
+            );
+            println!("  --port N            порт на 127.0.0.1 (по умолчанию свободный)");
+            println!("  --no-open           напечатать ссылку, не открывая браузер");
+            println!("  --bank, -b B        переопределить банк");
+            println!("Без явных адреса и ключа берёт .pi/mnemo.json проекта, иначе настройки CLI.");
+            println!("Остановить: Ctrl+C. Не передавайте одноразовую ссылку другим людям.");
+        }
         "search" => {
             println!("{}", render::rule("mnemo search — поиск по смыслу", color));
             println!("Русский запрос находит и английский текст.\n");
@@ -134,6 +149,7 @@ pub fn help(cmd: &str) {
             println!("  serve         HTTP-сервис: API, очередь, поиск");
             println!("  ingest        загрузить корпус Markdown");
             println!("  search        поиск по смыслу");
+            println!("  ui            открыть библиотеку банка в браузере");
             println!("  install-ext   pi-расширение в репозитории: файлы, ключ, конфиг");
             println!("{}", render::rule("Управление", color));
             println!("  bank          банки: list, create, delete");

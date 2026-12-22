@@ -80,6 +80,7 @@ async fn main() {
         "check" => cli::diag::check(&o),
         "ingest" => cli::ingest::cmd(&o).await,
         "search" => cli::search::cmd(&o).await,
+        "ui" => cli::ui::cmd(&o).await,
         "bank" => cli::bank::cmd(&o).await,
         "key" => cli::key::cmd(&o).await,
         "install-ext" => cli::install::cmd(&o).await,
@@ -117,6 +118,8 @@ struct Opts {
     /// Адрес сервиса: если задан, CLI работает по сети и не грузит модель.
     url: Option<String>,
     key: Option<String>,
+    port: u16,
+    no_open: bool,
     /// --json: машинный вывод вместо человеческого (stdout — только данные).
     json: bool,
     /// --color / --no-color перетирают автоопределение: цвет по умолчанию,
@@ -158,6 +161,8 @@ impl Opts {
             scope: None,
             label: None,
             json: false,
+            port: 0,
+            no_open: false,
             positional: vec![],
         };
         let allowed = allowed_flags(cmd, sub);
@@ -206,6 +211,9 @@ impl Opts {
                 "--config" | "-c" => o.config = Some(PathBuf::from(value()?)),
                 "--url" => o.url = Some(value()?),
                 "--key" => o.key = Some(value()?),
+                "--port" => o.port = value()?.parse().map_err(|_| "--port ожидает 0–65535")?,
+                "--no-open" => o.no_open = true,
+                _ if cmd == "ui" => return Err(format!("лишний аргумент ui: {a}")),
                 "--json" => o.json = true,
                 _ if a.is_empty() => {
                     // пустой позиционный — ошибка использования, а не «банк с пустым именем»
@@ -241,6 +249,7 @@ fn allowed_flags(cmd: &str, sub: &str) -> &'static [&'static str] {
             "--corpus", "--bank", "-b", "--limit", "--url", "--key", "--json",
         ],
         ("search", _) => &["--bank", "-b", "--limit", "--url", "--key", "--json"],
+        ("ui", _) => &["--bank", "-b", "--url", "--key", "--port", "--no-open"],
         // --json обещан только спискам.
         ("bank", "list") | ("key", "list") => &["--url", "--key", "--json"],
         ("key", "create") => &[

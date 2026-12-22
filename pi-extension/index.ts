@@ -7,6 +7,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { Type } from "typebox";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { formatSearch, type SearchResponse } from "./search.ts";
 
 type Settings = { baseUrl?: string; apiKey?: string; bank?: string };
 
@@ -109,77 +110,8 @@ function bankDocPath(bank: string, section: string, key: string): string {
 		.join("/")}`;
 }
 
-type SearchItem = {
-	document_key: string;
-	status: string;
-	updated_at: string | null;
-	chunk_no: number;
-	heading_path: string;
-	markdown: string;
-	tokens: number;
-	score: number;
-	dense_cos: number | null;
-	dense_rank: number | null;
-	fts_rank: number | null;
-	/** Откуда элемент: `chunk` — по тексту, `key_summary` — по key/summary, `both`. */
-	matched_by: string;
-};
-
-/** Сколько символов чанка показывать в поиске. Полный текст — mnemo_get. */
-const SNIPPET_CHARS = 600;
-
 /** Столько символов документа за один вызов: больше одного вызова в контекст не влезает. */
 const GET_CAP_CHARS = 24_000;
-
-/** Сниппет: чанк целиком в контекст не тащим. Возвращает текст и признак обрезки. */
-function clip(md: string): { text: string; truncated: boolean } {
-	// Переносы в три символа и больше — пустые строки между блоками: в JSON они стоят
-	// двух символов экранирования и структуры не добавляют.
-	const clean = md.trim().replace(/\n{3,}/g, "\n\n");
-	if (clean.length <= SNIPPET_CHARS) return { text: clean, truncated: false };
-	const cut = clean.lastIndexOf(" ", SNIPPET_CHARS);
-	return { text: clean.slice(0, cut > 0 ? cut : SNIPPET_CHARS).trim(), truncated: true };
-}
-
-/** `heading_path` пуст у чанка, который начинается с h1: заголовок документа и есть раздел. */
-function first_heading(md: string): string {
-	const line = md.split("\n").find((l) => l.startsWith("#"));
-	return line ? line.replace(/^#+\s*/, "").trim() : "";
-}
-
-
-function fmtItems(
-	items: SearchItem[],
-	docCount: number,
-	weak: boolean,
-	matchedTerms: string[],
-): string {
-	if (items.length === 0)
-		return JSON.stringify({ found: 0, weak: false, doc_count: 0, matched_terms: matchedTerms, items: [] });
-	return JSON.stringify({
-		found: items.length,
-		weak,
-		doc_count: docCount,
-		matched_terms: matchedTerms,
-		items: items.map((it, i) => {
-			const snippet = clip(it.markdown);
-			return {
-				n: i + 1,
-				doc: it.document_key,
-				chunk: it.chunk_no,
-				tokens: it.tokens,
-				cos: it.dense_cos === null ? null : Math.round(it.dense_cos * 100) / 100,
-				lexical: it.fts_rank !== null,
-				matched_by: it.matched_by,
-				updated: it.updated_at,
-				status: it.status,
-				section: it.heading_path || first_heading(it.markdown),
-				snippet: snippet.text,
-				truncated: snippet.truncated,
-			};
-		}),
-	});
-}
 
 export default function mnemoExtension(pi: ExtensionAPI) {
 	// Банк инструмента перекрывает проектный.
@@ -202,13 +134,14 @@ export default function mnemoExtension(pi: ExtensionAPI) {
 			"snippet is a passage; mnemo_outline and mnemo_get give the rest.",
 		promptSnippet: "Search the project knowledge base (Russian or English query)",
 		promptGuidelines: [
-			"Use mnemo_search before answering questions about project history, decisions, vendor behaviour or past fixes.",
+			"Call mnemo_search at the start of a non-trivial task and before answering questions about project history, decisions, vendor behaviour or past fixes: the bank holds what the repository does not.",
 		],
 		annotations: { readOnlyHint: true, idempotentHint: true },
 		parameters: Type.Object({
 			query: Type.String({ description: "Question or phrase, Russian or English" }),
 			bank: Type.Optional(Type.String({ description: "Bank other than this project's default" })),
 			limit: Type.Optional(Type.Number({ description: "How many chunks to return (default 5)" })),
+			offset: Type.Optional(Type.Integer({ minimum: 0, description: "Continue with next_offset; keep the same query, limit and filters" })),
 			path_prefix: Type.Optional(
 				Type.String({
 					description:
@@ -238,16 +171,9 @@ export default function mnemoExtension(pi: ExtensionAPI) {
 					}),
 				},
 				signal,
-			)) as {
-				items: SearchItem[];
-				returned_tokens: number;
-				truncated: boolean;
-				doc_count: number;
-				weak: boolean;
-				matched_terms: string[];
-			};
+			)) as SearchResponse;
 			return {
-				content: [{ type: "text", text: fmtItems(res.items, res.doc_count, res.weak, res.matched_terms) }],
+				content: [{ type: "text", text: formatSearch(res, params.query, params.offset) }],
 				details: {
 					bank,
 					returnedTokens: res.returned_tokens,
@@ -416,14 +342,14 @@ export default function mnemoExtension(pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "mnemo_put",
 		label: "mnemo: put document",
-		description:
-			"Store durable knowledge: an approved plan, a decision and why, a finding, a runbook. A newer " +
-			"revision supersedes a wrong one. Processing is asynchronous: the document becomes searchable " +
-			"once mnemo_list shows ready.",
-		promptSnippet: "Record a decision, finding or approved plan in the knowledge base",
+		description: "Save or update a project note. Use the same path for revisions. Indexing is asynchronous.",
+		promptSnippet: "Save a project note or update its draft",
 		promptGuidelines: [
-			"Record an approved plan or a durable finding under .mnemo/<slug>.md before implementing it, but only " +
-			"after the user has agreed.",
+			"Start a draft for substantial research, an approved plan (before coding), or a lasting decision. " +
+				"Write .mnemo/<slug>.md with Status: in-progress and call mnemo_put(path, summary) without asking. " +
+				"Update and republish that draft when findings or decisions change.",
+			"Before marking a note completed, rejected or superseded, ask the user to confirm the document and status. " +
+				"Without confirmation, keep its current status.",
 		],
 		annotations: { destructiveHint: false, idempotentHint: true },
 		parameters: Type.Object({
@@ -435,9 +361,7 @@ export default function mnemoExtension(pi: ExtensionAPI) {
 			),
 			bank: Type.Optional(Type.String()),
 			summary: Type.String({
-				description:
-					"Required retrieval digest: what the document is about, the decisions, the identifiers " +
-						"someone will search by. Not a copy of the heading and not a new fact",
+				description: "Topic, findings and searchable identifiers from the note.",
 			}),
 		}),
 		async execute(_id, params, signal, _onUpdate, ctx) {

@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 /// Содержимое расширения компилируется в бинарник: репозиторий ya-mnemo
 /// рядом не нужен, релизный архив самодостаточен.
 const EXT_TS: &str = include_str!("../../pi-extension/index.ts");
+const SEARCH_TS: &str = include_str!("../../pi-extension/search.ts");
 const SKILL_MD: &str = include_str!("../../pi-extension/SKILL.md");
 
 /// Что делает запуск: обновить файлы или подключить заново.
@@ -191,7 +192,7 @@ fn resolve_root(positional_dir: &str) -> anyhow::Result<PathBuf> {
 }
 
 /// Корень репозитория: ближайший предок с `.git` или `.pi`.
-fn find_root(from: &Path) -> Option<PathBuf> {
+pub(super) fn find_root(from: &Path) -> Option<PathBuf> {
     from.ancestors()
         .find(|d| d.join(".git").exists() || d.join(".pi").exists())
         .map(Path::to_path_buf)
@@ -203,6 +204,7 @@ fn layout(root: &Path) -> anyhow::Result<()> {
     let skill = root.join(".agents/skills/mnemo");
     std::fs::create_dir_all(&ext)?;
     std::fs::create_dir_all(&skill)?;
+    std::fs::write(ext.join("search.ts"), SEARCH_TS)?;
     std::fs::write(ext.join("index.ts"), EXT_TS)?;
     std::fs::write(skill.join("SKILL.md"), SKILL_MD)?;
     Ok(())
@@ -282,8 +284,10 @@ mod tests {
         let root = tmp("layout");
         layout(&root).unwrap();
         let ext = std::fs::read_to_string(root.join(".pi/extensions/mnemo/index.ts")).unwrap();
+        let search = std::fs::read_to_string(root.join(".pi/extensions/mnemo/search.ts")).unwrap();
         let skill = std::fs::read_to_string(root.join(".agents/skills/mnemo/SKILL.md")).unwrap();
         assert!(ext.contains("mnemo_search"), "расширение зашито в бинарник");
+        assert_eq!(search, SEARCH_TS);
         assert!(skill.contains("name: mnemo"), "навык зашит в бинарник");
         let _ = std::fs::remove_dir_all(&root);
     }

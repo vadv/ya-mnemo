@@ -7,3 +7,5 @@
 
 # служебные файлы агента
 /.pi
+/.agents/skills/mnemo
+.pi/mnemo.json

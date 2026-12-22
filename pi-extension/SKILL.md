@@ -1,90 +1,44 @@
 ---
 name: mnemo
-description: How this project's mnemo knowledge base works — the mnemo_search / mnemo_get / mnemo_list / mnemo_put tools. Open it when the answer may already be written down, when the user asks what changed recently, when a stored note is wrong, when the user approves a plan you are about to implement, when you have research or a decision worth keeping, or before you finish work that produced one.
+description: Search project knowledge at the start of substantial work. Keep plans, decisions and research up to date as in-progress drafts. Confirm final statuses with the user.
 ---
 
-# mnemo knowledge base
+# mnemo
 
-The bank holds what the repository does not: design notes with their reasoning, past decisions,
-vendor quirks, runbooks. Documents are markdown keyed by path, so `sections/replication.md` is an
-ordinary key.
+## Keep one note per topic
 
+- Search the bank and check `.mnemo/` first. Reuse the same file and key. Compare
+  conflicting copies before overwriting either. Never reopen a final note on your own.
+- At the start of substantial research, before coding an approved plan, or when making
+  a lasting decision, create or update `.mnemo/<slug>.md` as `in-progress` without asking. Skip routine
+  fixes, chat logs, secrets and copies of source files. Respect requests not to record.
+- Start with `# <subject>`, `Status: in-progress` and `Updated: YYYY-MM-DD` on separate
+  lines. Write in the project's language. Distinguish proposals from verified results.
+- Update the draft when a decision, evidence, blocker or next step changes. Refresh
+  `Updated:` and publish each meaningful revision with `mnemo_put(path, summary)`.
+  Summarize the finding, reason and searchable identifiers. Report the path or upload error.
 
-## Record what the next session will need
+## The user chooses the outcome
 
-Test: would a future session waste work without this? A chosen approach and its
-reasons, research you did not get from the repository, a plan the user approved.
-A small fix, a routine step, a passing observation — no.
-If yes, stop and ask. Never put a document in the bank before the user says yes.
+When an outcome is clear, save the evidence in the draft. Ask one short question in the
+user's language naming the document, proposed status and reason. For example:
+“Tests passed. Mark `search.md` as `completed`?”
 
-1. Look in `.mnemo/` first; the same work may already be recorded.
-2. Report: the decisions you took, the reasons, what you rejected and why. One
-   question, not a memo — the user answers yes or no.
-3. Wait. Write `.mnemo/<slug>.md` only after the user agrees, then send it to
-3. Wait. Write `.mnemo/<slug>.md` only after the user agrees, then send it to
-   the bank: `mnemo_put` with `path = .mnemo/<slug>.md` and a `summary`. The
-   file is read from disk, so nothing is written twice.
+- `completed`: work finished and verified. Include the checks.
+- `rejected`: approach ruled out. Explain why.
+- `superseded`: decision replaced. Link to the replacement.
 
-   `mnemo_put` rejects a document without an `h1`, so the file starts with
-   `# <what this is>` and carries `Status:`, one `h2` per section — in the
-   language of the document. An initiative goes in before the code; research
-   goes in while it is still fresh.
+Set and publish a final status only after the user confirms that document and status.
+Silence, passing tests and approval of the work do not confirm a status. If unsure,
+keep the draft. Do not ask again unless the outcome changes.
 
-The file is the source of truth: a human reads it in diffs, the next session
-reads it instead of starting over. When the recorded work changes or completes,
-edit the same file, note what was superseded and why, and send it again. Never
-create a second file for the same work. A yes covers that document: a later
-revision — an update, a correction — needs no fresh ask.
+## Read the evidence
 
-Before you finish: if the test above said yes, the task is not done until you
-have asked — and, if the answer was yes, until the file is written and
-`mnemo_put` has succeeded.
-## Retrieving
-
-- Start with `mnemo_search`: hybrid dense + full-text, so a Russian query finds English text and
-  vice versa. One element per document — `matched_by` says where it came from: `chunk` (the text),
-  `key_summary` (only `key`/`summary`) or `both`. The result is JSON — `found`, `weak`,
-  `matched_terms`, `doc_count`, and `items[]` with `doc`, `chunk`, `tokens`, `cos`, `lexical`,
-  `matched_by`, `updated`, `status`, `section`, `snippet` and `truncated`; a snippet is a passage,
-  not the document. `weak: true` means nothing matched for sure — the items are only the nearest
-  chunks, so retry with the vocabulary the documents themselves would use. `matched_terms` are the
-  query words the bank contains: only a couple of them (a stopword, say) means the answer is not
-  there, even when `weak` is false. If the answer is split across chunks, `mnemo_outline` by that
-  `doc` finds the rest.
-- Narrow with `path_prefix` ("adpg18/") when the project inside the bank is already known, and with
-  `since` (a date) for what changed after the last session. `updated` on a hit says when the fact was
-  written — trust it over your recollection, and say so when it is old.
-- `mnemo_outline <key>` before `mnemo_get` on a long document: sections with their chunk numbers,
-  cheap enough to always ask first.
-
-- `mnemo_get <key>` when the snippet is the right passage but the answer needs what surrounds it.
-  Long documents arrive in parts; the tail names the offset to continue from.
-- `mnemo_list` for coverage and recency. Every line is path, title, status and last change — enough
-  to decide what to read in full without opening it.
-
-## Storing
-
-- `mnemo_put` takes three required fields: `key`, `summary` and `text`. It reads the file from
-  disk when given `path`, and takes the body directly otherwise. Processing is asynchronous:
-  `mnemo_list` shows `pending` until the document is `ready`, and only then does search reach it —
-  a document you just put is absent from search by design, not missing.
-- `summary` is a short retrieval digest, not a copy of the heading and not a new fact: the subject,
-  the decisions, the identifiers someone will search by. The document is found by `key`, by the
-  meaning of `summary`, and by `text` — a thin `summary` leaves the first two ways unused.
-- This is also the correction mechanism: when a retrieved document proves wrong or stale, put a
-  document stating what it claimed and what is actually true. The newer revision supersedes it.
-
-## Not for
-
-- The conversation itself — session history is not the bank.
-- Secrets: the service key lives outside the prompt. Never write a key or a password into a
-  document, and never ask the user to paste one into a tool argument.
-- Bulk copies of repository files. The bank is for knowledge, not for mirroring source.
-
-## When it fails
-
-- `key rejected (401)` — the key was revoked or is wrong; the user has to issue a new one.
-- `not allowed (403)` — an admin operation with a bank-scoped key.
-- `bank or document not found (404)` — wrong bank or key; `mnemo_list` shows what exists.
-- `no bank for this directory` — the project has no `.pi/mnemo.json`; the bank belongs to the
-  project, not the machine.
+- `mnemo_search`: use `path_prefix` or `since` to narrow the search. `weak`, generic
+  `matched_terms` or a `key_summary` match alone do not establish a fact. Snippets
+  can start mid-chunk. Repeat the query and filters with `offset: next_offset` for more.
+- `mnemo_outline(key)` shows sections. Use it before `mnemo_get(key)` on long notes;
+  continue with the returned `from`. Check the date and status. Drafts are provisional;
+  rejected and superseded approaches are not current guidance.
+- `mnemo_list` shows recent changes and indexing errors. API `status` is indexing only.
+  Until `ready`, search may show the previous revision. `ready` is not user approval.

@@ -12,10 +12,12 @@ pub mod ingest;
 pub mod install;
 pub mod key;
 pub mod search;
+pub mod ui;
 
 use std::path::PathBuf;
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Credentials {
     pub base_url: Option<String>,
     pub api_key: Option<String>,
